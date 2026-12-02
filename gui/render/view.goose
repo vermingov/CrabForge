@@ -100,6 +100,29 @@ fn view_keys(v: View&, id: i64) {
     }
 }
 
+// F and Escape for view `id` from the window holding it, which takes them
+// whatever has the keys (MainWindow's tunnelling handler, C# 0.11.0): F
+// toggles First Person and gives the view the keys; in First Person,
+// Escape leaves it. True when a key was taken or the view still flies:
+// then the window's other keys stand back and leave the rest to the view.
+fn window_first_person_keys(id: i64) -> bool {
+    let v .= views[id];
+    var took = false;
+    for e in gfx::events() {
+        if e.kind != gfx::EVENT_KEY || !e.down { continue; }
+        let key = gfx::key_name(e.scancode);
+        if key == "F" && (e.mods & (gfx::MOD_SHIFT | gfx::MOD_CTRL | gfx::MOD_ALT | gfx::MOD_GUI)) == 0 {
+            set_first_person(v, !v.cam.first_person);
+            if v.cam.first_person { v.pointer.focused = true; }
+            took = true;
+        } else if key == "Escape" && v.cam.first_person {
+            set_first_person(v, false);
+            took = true;
+        }
+    }
+    return took || v.cam.first_person;
+}
+
 // Mouse and keys for view `id`, whose image is at r (ui units). True when
 // the user moved the camera this frame, which holds off auto-rotate.
 fn take_input(ctx: ui::Context, v: View&, id: i64, r: ui::Rect, scale: f32, dt: f32) -> bool {

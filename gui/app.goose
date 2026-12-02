@@ -43,6 +43,7 @@ import gui.pages.favorites;
 import gui.pages.models;
 import gui.preview.sidebar;
 import gui.preview.pane;
+import gui.render.view;
 import gui.main_keys;
 import gui.splash;
 namespace app;
@@ -169,6 +170,9 @@ fn modal_open() -> bool { dialogs::is_open() || viewer::rad_open }
 fn shortcuts(s: State&, ctx: ui::Context) {
     if modal_open() || viewer::is_open() || gate::keys_blocked() { return; }
     let typing = ui::wants_keyboard(ctx);
+    // The 3D preview sidebar's F and Escape come first, and while it flies
+    // the window's keys (presets, Ctrl+1..7, stepping) leave it WASD.
+    if !typing && preview::shown(preview_page(s.mode)) && render::window_first_person_keys(render::VIEW_PREVIEW) { return; }
     let tag_mode = s.mode == MODE_EXPLORER || s.mode == MODE_MODELS || s.mode == MODE_AUDIO || s.mode == MODE_RADIO ||
                    s.mode == MODE_FAVORITES;
     if !typing && tag_mode {

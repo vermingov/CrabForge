@@ -14,9 +14,18 @@ namespace awc;
 
 enum RadioSimClipKind { Song, Host, Ident, Ad, News }
 
+// A run of the text handed to build_plan; empty by default.
+struct SimText { at: i64 = 0, len: i64 = 0 }
+
 // A clip is known by its index in the caller's list; the caller keeps its
-// name and source.
-struct RadioSimClip { kind: RadioSimClipKind, duration_seconds: f64 }
+// source. `label` names it; a host line's `for_song` names the song it
+// introduces (empty: any song).
+struct RadioSimClip { kind: RadioSimClipKind, duration_seconds: f64, label: SimText = SimText { .. }, for_song: SimText = SimText { .. } }
+
+fn sim_text(text: const u8[:], t: SimText) -> const u8[:] {
+    if t.at < 0 || t.len <= 0 || t.at + t.len > text.len { return text[0..0]; }
+    return text[t.at..t.at + t.len];
+}
 
 struct RadioSimOptions {
     target_duration_seconds: f64 = 900.0,
@@ -93,6 +102,36 @@ fn pick(clips: const RadioSimClip[:], pool: const i64[:], r: rng&, h: RadioSimHi
     return chosen;
 }
 
+// PickHostForSong: a host line made for this song (either name containing
+// the other, ignoring case) when there is one, else a line for any song.
+fn pick_host_for_song(clips: const RadioSimClip[:], text: const u8[:], hosts: const i64[:], song: i64, r: rng&,
+                      h: RadioSimHistory&) -> i64 {
+    if hosts.len == 0 { return -1; }
+    let title = sim_text(text, clips[song].label);
+    var targeted: i64[>..] = [];
+    var generic: i64[>..] = [];
+    for c in hosts {
+        let target = sim_text(text, clips[c].for_song);
+        if trim(target).len == 0 { generic.push(c); }
+        else if contains_ci(title, target) || contains_ci(target, title) { targeted.push(c); }
+    }
+    if targeted.len > 0 { return pick(clips, targeted, r, h); }
+    return pick(clips, if generic.len > 0 { generic[..] } else { hosts }, r, h);
+}
+
+fn fold_ascii(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+
+// Contains(needle, OrdinalIgnoreCase) for ASCII text; an empty needle is in anything.
+fn contains_ci(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len > hay.len { return false; }
+    for start in hay.len - needle.len + 1 {
+        var i = 0;
+        while i < needle.len && fold_ascii(hay[start + i]) == fold_ascii(needle[i]) { i++; }
+        if i == needle.len { return true; }
+    }
+    return false;
+}
+
 // MarkerWindow: the named cue pair as plan seconds, when both are there in order.
 fn marker_window(m: const MarkerTrack&, song_start: f64, start_name: const u8[:], end_name: const u8[:]) -> f64, f64, bool {
     var start = -1.0;
@@ -142,7 +181,7 @@ fn finish_plan(events: RadioBroadcastEvent[>..]&, o: RadioSimOptions) -> RadioBr
 
 // BuildPlan. F(i) gives song i's cue markers (an empty track for none); it
 // is asked only for songs the plan picks, since it may read the song's AWC.
-fn build_plan<F>(clips: const RadioSimClip[:], options: RadioSimOptions, h: RadioSimHistory&) -> RadioBroadcastPlan {
+fn build_plan<F>(clips: const RadioSimClip[:], text: const u8[:], options: RadioSimOptions, h: RadioSimHistory&) -> RadioBroadcastPlan {
     var o = options;
     var events: RadioBroadcastEvent[>..] = [];
     // The C# threw on these; an empty plan is what a caller can show.
@@ -212,7 +251,7 @@ fn build_plan<F>(clips: const RadioSimClip[:], options: RadioSimOptions, h: Radi
         since_news++;
 
         if hosts.len > 0 && o.host_every_n_songs > 0 && since_host >= o.host_every_n_songs {
-            let hc = pick(clips, hosts, r, h);
+            let hc = pick_host_for_song(clips, text, hosts, s, r, h);
             if hc >= 0 {
                 let d = clips[hc].duration_seconds;
                 let markers = F(s);
@@ -347,27 +386,80 @@ fn mix_block(plan: const RadioBroadcastPlan&, clips: const RadioSimClip[:], sour
     }
 }
 
-// Mixes the plan in blocks, handing each chunk's interleaved stereo PCM to
-// F(start_frame, pcm); F returns true to stop early (a cancel).
-fn render_blocks<F>(plan: const RadioBroadcastPlan&, clips: const RadioSimClip[:], sources: const MixSource[:], pcm: const i16[:]) -> bool {
-    let total = mix_frames(plan.timeline_duration_seconds);
+// Mixes `frames` frames of the plan from `first`, in blocks, handing each
+// chunk's interleaved stereo PCM to F(offset from first, pcm); F returns
+// true to stop early (a cancel).
+fn render_range<F>(plan: const RadioBroadcastPlan&, clips: const RadioSimClip[:], sources: const MixSource[:], pcm: const i16[:],
+                   first: i64, frames: i64) -> bool {
     var left: f32[>..] = [];
     var right: f32[>..] = [];
     var duck: f32[>..] = [];
     var chunk: i16[>..] = [];
-    var start: i64 = 0;
-    while start < total {
-        let count = min(MIX_BLOCK, total - start);
+    var done: i64 = 0;
+    while done < frames {
+        let count = min(MIX_BLOCK, frames - done);
         left.resize(count, 0.0);
         right.resize(count, 0.0);
         duck.resize(count, 1.0);
-        mix_block(plan, clips, sources, pcm, start, left, right, duck);
+        mix_block(plan, clips, sources, pcm, first + done, left, right, duck);
         chunk.clear();
         for i in count { chunk.push(to_pcm(left[i])); chunk.push(to_pcm(right[i])); }
-        if F(start, chunk) { return false; }
-        start += count;
+        if F(done, chunk) { return false; }
+        done += count;
     }
     return true;
+}
+
+fn render_blocks<F>(plan: const RadioBroadcastPlan&, clips: const RadioSimClip[:], sources: const MixSource[:], pcm: const i16[:]) -> bool {
+    return render_range(plan, clips, sources, pcm, 0, mix_frames(plan.timeline_duration_seconds), F);
+}
+
+// GetEventsInWindow: whether the event plays at some time in [start, start + seconds).
+fn in_window(e: RadioBroadcastEvent, start: f64, seconds: f64) -> bool {
+    let s = max(0.0, start);
+    return e.end_seconds > s && e.start_seconds < s + max(0.0, seconds);
+}
+
+// RenderWindow: `seconds` of the plan from `start` (cut at its end) as 48 kHz
+// stereo, with the tuning static over its first 85 ms when `tuning`. F as
+// for render_range; empty when cancelled or outside the plan.
+fn render_window<F>(plan: const RadioBroadcastPlan&, clips: const RadioSimClip[:], sources: const MixSource[:], pcm: const i16[:],
+                    start: f64, seconds: f64, tuning: bool, out: i16[>..]&) -> bool {
+    out.clear();
+    let first = mix_frames(max(0.0, start));
+    let plan_frames = mix_frames(plan.timeline_duration_seconds);
+    var frames = mix_frames(max(0.0, seconds));
+    if first >= plan_frames || frames == 0 { return true; }
+    frames = min(frames, plan_frames - first);
+    let finished = render_range(plan, clips, sources, pcm, first, frames) { at, chunk =>
+        out.append(chunk);
+        F()
+    };
+    if !finished { out.clear(); return false; }
+    if tuning { tuning_static(out); }
+    return true;
+}
+
+let TUNING_SECONDS = 0.085;
+
+// ApplyTuningStatic: a burst of high-passed white noise under a sine
+// envelope over the first 85 ms, with the music fading in under it.
+fn tuning_static(stereo: i16[:]) {
+    let frames = min(stereo.len / 2, (MIX_RATE * TUNING_SECONDS) as! i64);
+    var r = rng { 0x52414449 };
+    var lp: f32 = 0.0;
+    for i in frames {
+        let t = i / (frames as f64);
+        let env = sin(PI * t);
+        let white = (r.rand_flt() * 2.0 - 1.0) as f32;
+        lp = lp * 0.65 + white * 0.35;
+        let burst = (white - lp) * (0.26 * env) as f32;
+        let fade = smooth(t);
+        let l = (stereo[i * 2] / 32767.0 * fade) as f32 + burst;
+        let rr = (stereo[i * 2 + 1] / 32767.0 * fade) as f32 + burst * 0.92;
+        stereo[i * 2] = to_pcm(l);
+        stereo[i * 2 + 1] = to_pcm(rr);
+    }
 }
 
 // Render: the whole plan as 48 kHz stereo.

@@ -344,7 +344,7 @@ fn test_host_placement() {
     clips.push(clip(awc::RadioSimClipKind.Song, 30.0));
     clips.push(clip(awc::RadioSimClipKind.Host, 4.0));
     var h = awc::RadioSimHistory { .. };
-    let p = awc::build_plan(clips, only_hosts(30.0, 7), h) { i =>
+    let p = awc::build_plan(clips, "", only_hosts(30.0, 7), h) { i =>
         markers([Cue { name: "INTRO_START", seconds: 5.0 }, Cue { name: "INTRO_END", seconds: 15.0 },
                  Cue { name: "OUTRO_START", seconds: 20.0 }, Cue { name: "OUTRO_END", seconds: 28.0 }])
     };
@@ -358,7 +358,7 @@ fn test_host_placement() {
     outro.push(clip(awc::RadioSimClipKind.Song, 30.0));
     outro.push(clip(awc::RadioSimClipKind.Host, 4.0));
     var h2 = awc::RadioSimHistory { .. };
-    let p2 = awc::build_plan(outro, only_hosts(30.0, 3), h2) { i =>
+    let p2 = awc::build_plan(outro, "", only_hosts(30.0, 3), h2) { i =>
         markers([Cue { name: "OUTRO_START", seconds: 20.0 }, Cue { name: "OUTRO_END", seconds: 28.0 }])
     };
     let e2, n2 = host_event(p2, outro);
@@ -375,7 +375,7 @@ fn test_history() {
     o.crossfade_seconds = 0.0;
     o.history_size = 3;
     var h = awc::RadioSimHistory { size: 3, .. };
-    let p = awc::build_plan(clips, o, h, awc::no_markers);
+    let p = awc::build_plan(clips, "", o, h, awc::no_markers);
     var song_ids: i64[>..] = [];
     var host_ids: i64[>..] = [];
     for e in p.events {
@@ -395,7 +395,7 @@ fn test_crossfade() {
     let o = awc::RadioSimOptions { target_duration_seconds: 30.0, crossfade_seconds: 2.0, host_every_n_songs: 0, ident_every_n_songs: 0,
                                    ad_every_n_songs: 0, news_every_n_songs: 0, seed: 5, .. };
     var h = awc::RadioSimHistory { .. };
-    let p = awc::build_plan(clips, o, h, awc::no_markers);
+    let p = awc::build_plan(clips, "", o, h, awc::no_markers);
     check::that(p.events.len >= 2, "sim crossfade plays two songs");
     if p.events.len >= 2 {
         check::that(p.events[1].start_seconds < p.events[0].end_seconds, "sim songs overlap");
@@ -409,7 +409,7 @@ fn test_crossfade() {
     let so = awc::RadioSimOptions { target_duration_seconds: 30.0, host_every_n_songs: 0, ident_every_n_songs: 1, ad_every_n_songs: 0,
                                     news_every_n_songs: 0, seed: 9, .. };
     var sh = awc::RadioSimHistory { .. };
-    let sp = awc::build_plan(separated, so, sh, awc::no_markers);
+    let sp = awc::build_plan(separated, "", so, sh, awc::no_markers);
     var gapless = true;
     for e, i in sp.events {
         if i > 0 && e.start_seconds < sp.events[i - 1].end_seconds - 0.0001 { gapless = false; }
@@ -421,11 +421,11 @@ fn test_crossfade() {
     talk.push(clip(awc::RadioSimClipKind.Ad, 5.0));
     let to = awc::RadioSimOptions { target_duration_seconds: 20.0, seed: 1, .. };
     var th = awc::RadioSimHistory { .. };
-    let tp = awc::build_plan(talk, to, th, awc::no_markers);
+    let tp = awc::build_plan(talk, "", to, th, awc::no_markers);
     check::that(tp.events.len > 0 && tp.timeline_duration_seconds >= 20.0, "sim without songs plays the rest back to back");
     let bad = awc::RadioSimOptions { target_duration_seconds: -1.0, .. };
     var bh = awc::RadioSimHistory { .. };
-    check::eq(awc::build_plan(clips, bad, bh, awc::no_markers).events.len, 0, "sim negative target gives an empty plan");
+    check::eq(awc::build_plan(clips, "", bad, bh, awc::no_markers).events.len, 0, "sim negative target gives an empty plan");
 }
 
 // A constant tone appended to `pcm`, as the mixer's source for one clip.
@@ -500,6 +500,59 @@ fn test_wav() {
     check::that(any, "wav has sound");
 }
 
+// RenderWindow_extracts_requested_slice_and_applies_tuning_static.
+fn test_window() {
+    var clips: awc::RadioSimClip[>..] = [];
+    clips.push(clip(awc::RadioSimClipKind.Song, 10.0));
+    var pcm: i16[>..] = [];
+    var sources: awc::MixSource[>..] = [];
+    sources.push(tone(pcm, 48000, 10.0, 16000.0 / 32767.0, 2));
+    let p = plan_of([event(0.0, 10.0, 0, 0.0, false)], awc::RadioSimOptions { .. });
+    var plain: i16[>..] = [];
+    var zapped: i16[>..] = [];
+    let a = awc::render_window(p, clips, sources, pcm, 3.0, 2.0, false, plain) { false };
+    let b = awc::render_window(p, clips, sources, pcm, 3.0, 2.0, true, zapped) { false };
+    check::that(a && b, "window rendered");
+    check::eq(plain.len, 2 * 48000 * 2, "window is the requested two seconds of stereo");
+    check::eq(zapped.len, plain.len, "static keeps the length");
+    var any = false;
+    for v in plain { if v != 0 { any = true; } }
+    check::that(any, "window has sound");
+    check::that(plain[..2000] != zapped[..2000], "tuning static changes the start");
+    check::that(plain[20000..] == zapped[20000..], "and only the first 85 ms");
+    var tail: i16[>..] = [];
+    let c = awc::render_window(p, clips, sources, pcm, 9.0, 60.0, false, tail) { false };
+    check::eq(tail.len, 48000 * 2, "a window is cut at the plan's end");
+    var none: i16[>..] = [];
+    let d = awc::render_window(p, clips, sources, pcm, 12.0, 5.0, false, none) { false };
+    check::eq(none.len, 0, "a window past the end is empty");
+    var stopped: i16[>..] = [];
+    check::that(!awc::render_window(p, clips, sources, pcm, 0.0, 5.0, false, stopped) { true }, "a window can be cancelled");
+    check::that(awc::in_window(event(1.0, 4.0, 0, 0.0, false), 3.0, 2.0), "an event running into the window is in it");
+    check::that(!awc::in_window(event(1.0, 3.0, 0, 0.0, false), 3.0, 2.0), "an event ending at its start is not");
+    check::that(!awc::in_window(event(5.0, 8.0, 0, 0.0, false), 3.0, 2.0), "nor one starting at its end");
+}
+
+// Planner_prefers_song_specific_host_clip_when_ForSong_matches.
+fn test_song_host() {
+    let text = "Midnight DriveGeneric HostSpecific Intro";
+    var clips: awc::RadioSimClip[>..] = [];
+    clips.push(awc::RadioSimClip { kind: awc::RadioSimClipKind.Song, duration_seconds: 60.0, label: awc::SimText { at: 0, len: 14 }, .. });
+    clips.push(awc::RadioSimClip { kind: awc::RadioSimClipKind.Host, duration_seconds: 4.0, label: awc::SimText { at: 14, len: 12 }, .. });
+    clips.push(awc::RadioSimClip { kind: awc::RadioSimClipKind.Host, duration_seconds: 4.0, label: awc::SimText { at: 26, len: 14 },
+                                   for_song: awc::SimText { at: 0, len: 14 } });
+    let seeds: u64[4] = [42, 1, 7, 99];
+    for seed in seeds {
+        var h = awc::RadioSimHistory { .. };
+        let p = awc::build_plan(clips, text, awc::RadioSimOptions { target_duration_seconds: 50.0, host_every_n_songs: 1, seed: seed, .. }, h,
+                                awc::no_markers);
+        let e, n = host_event(p, clips);
+        check::eq(n, 1, "song host: one host line");
+        check::eq(e.clip, 2, str("song host: the line made for the song wins, seed ", seed));
+    }
+    check::that(awc::contains_ci("Midnight Drive (Remix)", "midnight drive"), "song host: names compare ignoring case");
+}
+
 fn ::test_radio() {
     radio_test::test_markers();
     radio_test::test_schedule();
@@ -511,4 +564,6 @@ fn ::test_radio() {
     radio_test::test_crossfade();
     radio_test::test_render();
     radio_test::test_wav();
+    radio_test::test_window();
+    radio_test::test_song_host();
 }

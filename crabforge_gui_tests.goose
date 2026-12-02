@@ -14,6 +14,7 @@ import tests.gui_peds_keys_test;
 import tests.gui_main_keys_test;
 import tests.gui_models_test;
 import tests.gui_view3d_test;
+import tests.gui_preview_fps_test;
 import tests.gui_export_all_test;
 
 fn main() {
@@ -29,6 +30,7 @@ fn main() {
     test_gui_main_keys();
     test_gui_models();
     test_gui_view3d();
+    test_gui_preview_fps();
     test_gui_export_all();
     check::finish();
 }

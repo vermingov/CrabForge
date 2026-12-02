@@ -19,6 +19,7 @@ import gui.explorer.actions;
 import gui.stores.column_layout;
 import gui.columns;
 import gui.models.list;
+import gui.render.gpu;
 namespace modelsview;
 
 let GROUPS_W: f32 = 260.0;
@@ -207,9 +208,10 @@ fn position_of_selected() -> i64 {
     return -1;
 }
 
-// ModelsList's keys while it has them: Up and Down step (a ListBox's), Enter opens.
+// ModelsList's keys while it has them: Up and Down step (a ListBox's), Enter
+// opens. A click in the preview's 3D view, or its First Person, takes them.
 fn keys(ctx: ui::Context) {
-    guard focus == FOCUS_LIST && !ui::wants_keyboard(ctx) && !gate::keys_blocked() && filtered.len > 0 else { return; }
+    guard focus == FOCUS_LIST && !render::views[render::VIEW_PREVIEW].pointer.focused && !ui::wants_keyboard(ctx) && !gate::keys_blocked() && filtered.len > 0 else { return; }
     if ui::input_is_key_pressed(ctx, ui::KEY_ENTER) && selected >= 0 { open_item(selected); }
     let k = position_of_selected();
     if gfx::key_pressed("Up") { select_only(if k < 0 { filtered.len - 1 } else { max(0, k - 1) }); }

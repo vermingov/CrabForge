@@ -60,8 +60,10 @@ fn draw(ctx: ui::Context, page: i64, h: f32) {
     let vr = ui::rect(o.x, top, o.w, max(1.0, controls_y - top));
     audioplay::put(ctx, o, vr);
     // In the Explorer the window's keys step files first, as its tunnel
-    // handler did; on the other pages the view has them all.
-    view().taken_keys = if page == PAGE_EXPLORER { window_keys() } else { 0 };
+    // handler did; on the other pages, and in First Person, the view has
+    // them all. The window also takes F and Escape (app::shortcuts).
+    view().taken_keys = if page == PAGE_EXPLORER && !view().cam.first_person { window_keys() } else { 0 };
+    view().window_keys = true;
     let r = render::view_widget(ctx, render::VIEW_PREVIEW);
     if r.w > 0.0 { hint(ctx, r); }
     controls(ctx, o, ui::rect(o.x, controls_y, o.w, ch));
