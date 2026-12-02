@@ -18,6 +18,7 @@ import gui.audio.player;
 import gui.audio.meta_cache;
 import gui.update_ui;
 import gui.radio.sim;
+import gui.radio.model;
 import gui.render.gpu;
 import gui.render.spin;
 import tests.check;
@@ -91,7 +92,7 @@ fn frame(s: app::State&, ctx: ui::Context, p: pacing::Pacer&, now: f64) -> bool 
     app::frame(s, ctx);
     audioplay::poll();
     radiosim::poll();
-    let draw = pacing::wants_draw(p, ctx, now, pacing::busy_reason(s.started, gfx::time()));
+    let draw = pacing::wants_draw(p, ctx, now, pacing::busy_reason(s, gfx::time()));
     if draw {
         gfx::begin_screen(float4 { 0.1, 0.1, 0.1, 1.0 });
         gfx::end_pass();
@@ -112,11 +113,11 @@ fn pacing_frames() {
     // Work earlier tests started (a decode, a store scan, an update check)
     // finishes first, as it would in the GUI: up to about five seconds.
     for i in 250 {
-        if pacing::busy_reason(s.started, gfx::time()).len == 0 { break; }
+        if pacing::busy_reason(s, gfx::time()).len == 0 { break; }
         frame(s, ctx, p, 0.0);
         sleep_ms(20);
     }
-    let left = pacing::busy_reason(s.started, gfx::time());
+    let left = pacing::busy_reason(s, gfx::time());
     check::that(left.len == 0, str("no work is left under way before the idle checks: ", left));
     let t = 1000.0;
     check::that(frame(s, ctx, p, t), "the first frame is drawn");
@@ -145,6 +146,16 @@ fn pacing_frames() {
     render::polled_frame = gfx::frame_count() - 5;
     check::that(!pacing::uploading(), "a backlog no view polls any more does not");
     render::backlog = false;
+
+    // A page's own work counts only while the page is shown: Radio scanning
+    // songs (its results are taken on the Radio page), seen from another page.
+    radio::loading_songs = true;
+    s.mode = app::MODE_EXPLORER;
+    check::that(!pacing::busy(s, gfx::time()), "a song scan the Radio page left running does not keep another page drawing");
+    s.mode = app::MODE_RADIO;
+    check::eq(pacing::busy_reason(s, gfx::time()), "radio::loading_songs", "on the Radio page it does");
+    radio::loading_songs = false;
+    s.mode = app::MODE_WORLD;
 
     // (audioplay::poll ends a "playing" with no voice, so indexing stands in for work here.)
     game::busy = true;

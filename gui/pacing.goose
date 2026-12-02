@@ -18,6 +18,7 @@ import vec;
 import gfx;
 import ui;
 import gui.game;
+import gui.app;
 import gui.update_ui;
 import gui.audio.player;
 import gui.audio.meta_cache;
@@ -59,14 +60,20 @@ fn spinning(now: f64) -> bool {
     return false;
 }
 
-// Meshes left waiting by a view's upload last frame; a backlog no view
-// polls any more (its page was left) changes nothing on screen.
-fn uploading() -> bool { render::backlog && render::polled_frame >= gfx::frame_count() - 1 }
+// Whether a 3D view polled its uploads last frame: meshes and sharper
+// textures a page left behind (its view no longer drawn) change nothing on
+// screen until it is shown again, which takes input.
+fn view_polling() -> bool { render::polled_frame >= gfx::frame_count() - 1 }
+
+fn uploading() -> bool { render::backlog && view_polling() }
 
 // The work under way whose results reach the screen with no input, or a
-// picture updated in place, by name; "" for none.
-fn busy_reason(started: bool, now: f64) -> const u8[:] {
-    if !started { return "start-up"; }
+// picture updated in place, by name; "" for none. The World, Peds and Radio
+// pages take their workers' results only while they are shown, so their
+// work counts only then: coming back to the page is input.
+fn busy_reason(s: const app::State&, now: f64) -> const u8[:] {
+    let page = s.mode;
+    if !s.started { return "start-up"; }
     if game::busy { return "game::busy (indexing)"; }
     if update_ui::checking { return "update_ui::checking"; }
     if update_ui::installing { return "update_ui::installing"; }
@@ -77,14 +84,14 @@ fn busy_reason(started: bool, now: f64) -> const u8[:] {
     if radiosim::playing_station >= 0 { return "radiosim::playing_station"; }
     if radiosim::simulating { return "radiosim::simulating"; }
     if radiosim::exporting { return "radiosim::exporting"; }
-    if radio::loading_songs { return "radio::loading_songs"; }
-    if worldview::loading.count > 0 { return "worldview::loading (chunks)"; }
-    if worldview::loading_place { return "worldview::loading_place"; }
-    if worldview::waiting_for_links { return "worldview::waiting_for_links"; }
+    if radio::loading_songs && page == app::MODE_RADIO { return "radio::loading_songs"; }
+    if worldview::loading.count > 0 && page == app::MODE_WORLD { return "worldview::loading (chunks)"; }
+    if worldview::loading_place && page == app::MODE_WORLD { return "worldview::loading_place"; }
+    if worldview::waiting_for_links && page == app::MODE_WORLD { return "worldview::waiting_for_links"; }
     if uploading() { return "render::backlog"; }
-    if render::pool.detail_in_flight > 0 { return "render detail textures"; }
-    if pedsview::loading { return "pedsview::loading"; }
-    if pedsview::pending >= 0 { return "pedsview::pending"; }
+    if render::pool.detail_in_flight > 0 && view_polling() { return "render detail textures"; }
+    if pedsview::loading && page == app::MODE_PEDS { return "pedsview::loading"; }
+    if pedsview::pending >= 0 && page == app::MODE_PEDS { return "pedsview::pending"; }
     if preview::loading { return "preview::loading"; }
     if viewer::vp_loading { return "viewer::vp_loading"; }
     if viewer::video_playing { return "viewer::video_playing"; }
@@ -99,7 +106,7 @@ fn busy_reason(started: bool, now: f64) -> const u8[:] {
     return "";
 }
 
-fn busy(started: bool, now: f64) -> bool { busy_reason(started, now).len > 0 }
+fn busy(s: const app::State&, now: f64) -> bool { busy_reason(s, now).len > 0 }
 
 // Whether to draw the frame the ui just built: it differs from the last
 // one, input came, a 3D view drew, the window changed, work is under way,
