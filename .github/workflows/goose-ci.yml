@@ -2,7 +2,7 @@ name: Goose CI
 
 on:
   push:
-    branches: [ main, goose-port ]
+    branches: [ main ]
   pull_request:
     branches: [ main ]
 

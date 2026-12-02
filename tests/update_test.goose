@@ -4,6 +4,12 @@ import core.fsutil;
 import tests.check;
 
 fn ::test_update() {
+    check::that(update::follows_old_home("origin/goose-port", "https://github.com/vermingov/CrabForge.git"), "git: goose-port branch is an old home");
+    check::that(update::follows_old_home("origin/main", "https://github.com/Crab-Port/CrabForge.git"), "git: Crab-Port remote is an old home");
+    check::that(update::follows_old_home("up/main", "git@github.com:SKBwastaken/CrabForge.git"), "git: SKBwastaken remote is an old home");
+    check::that(update::follows_old_home("", ""), "git: no upstream follows main");
+    check::that(!update::follows_old_home("origin/main", "https://github.com/vermingov/CrabForge.git"), "git: vermingov main is followed as is");
+    check::that(!update::follows_old_home("origin/my-feature", "https://github.com/someone/CrabForge.git"), "git: another fork's branch is followed as is");
     check::that(update::newer("goose-v0.9.2", "0.9.1"), "update newer patch");
     check::that(update::newer("goose-v1.0", "0.9.9.9"), "update newer major");
     check::that(!update::newer("goose-v0.9.1", "0.9.1"), "update same is not newer");

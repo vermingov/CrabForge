@@ -6,7 +6,9 @@
 //   vermingov/CrabForge, with the archive
 //   for this platform attached;
 // * running from a git checkout whose branch is behind its upstream: then
-//   updating is `git pull --ff-only` and rebuilding with goose.
+//   updating is a fast-forward and rebuilding with goose. A checkout that
+//   still follows the old homes (the `goose-port` branch, or Crab-Port /
+//   SKBwastaken remotes) follows `main` of REPOSITORY instead.
 //
 // Goose has no networking, so the network is `curl` and the repository is
 // `git`, both run as subprocesses. Files are replaced in place: renaming
@@ -24,6 +26,8 @@ let VERSION = "1.1.0";
 let REPOSITORY = "vermingov/CrabForge";
 let RELEASES_PAGE = "https://github.com/vermingov/CrabForge/releases";
 let TAG_PREFIX = "goose-v";
+let MAIN_URL = "https://github.com/vermingov/CrabForge.git";
+let MAIN_BRANCH = "main";
 
 struct Info {
     found: bool = false,
@@ -34,6 +38,7 @@ struct Info {
     asset_url: u8[..512] = [],
     git_root: u8[..1024] = [],
     behind: i64 = 0,              // commits, in git mode
+    git_target: u8[..16] = [],    // the ref to fast-forward to: @{u} or FETCH_HEAD
 }
 
 fn asset_name() -> const u8[:] {
@@ -169,11 +174,45 @@ fn read_trimmed_int(path: const u8[:]) -> i64 {
     return if ok { n } else { 0 };
 }
 
-fn git_behind(root: const u8[:]) -> i64 {
-    let fetch = ["git", "-C", root, "fetch", "--quiet"];
-    if platform::run(fetch) != 0 { return 0; }
+// A git command's output, trimmed; empty when it fails.
+fn git_output(args: const u8[:][:], out: u8[>..]&) {
+    let path = temp_file("crabforge-git-out.txt");
+    var text: u8[>..] = [];
+    if platform::run(args, path) == 0 && read_file(path, text) { out.append(trim(text)); }
+    delete_file(path);
+}
+
+// Whether the checkout follows a branch or remote the project has left:
+// the `goose-port` branch, or the Crab-Port and SKBwastaken repositories.
+fn follows_old_home(upstream: const u8[:], remote_url: const u8[:]) -> bool {
+    return upstream.len == 0 || ends_with(upstream, "/goose-port") ||
+           find(remote_url, "Crab-Port/") >= 0 || find(remote_url, "SKBwastaken/") >= 0;
+}
+
+// The ref to update to: the upstream branch, or FETCH_HEAD holding
+// REPOSITORY's main for a checkout that follows an old home. Empty when
+// nothing could be fetched.
+fn git_target(root: const u8[:], out: u8[>..]&) {
+    var upstream: u8[>..] = [];
+    git_output(["git", "-C", root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], upstream);
+    var remote_url: u8[>..] = [];
+    let slash = find(upstream, "/");
+    if slash > 0 {
+        let key = str("remote.", upstream[..slash], ".url");
+        git_output(["git", "-C", root, "config", "--get", key], remote_url);
+    }
+    if follows_old_home(upstream, remote_url) {
+        if platform::run(["git", "-C", root, "fetch", "--quiet", MAIN_URL, MAIN_BRANCH]) == 0 { out.append("FETCH_HEAD"); }
+        return;
+    }
+    if platform::run(["git", "-C", root, "fetch", "--quiet"]) == 0 { out.append("@{u}"); }
+}
+
+fn git_behind(root: const u8[:], target: const u8[:]) -> i64 {
+    if target.len == 0 { return 0; }
     let out = temp_file("crabforge-git-behind.txt");
-    let count = ["git", "-C", root, "rev-list", "--count", "HEAD..@{u}"];
+    let range = str("HEAD..", target);
+    let count = ["git", "-C", root, "rev-list", "--count", range];
     if platform::run(count, out) != 0 { return 0; }
     let n = read_trimmed_int(out);
     delete_file(out);
@@ -194,11 +233,14 @@ fn check(current: const u8[:]) -> Info {
     }
     delete_file(list);
     if !info.found && in_git {
-        let behind = git_behind(root);
+        var target: u8[>..] = [];
+        git_target(root, target);
+        let behind = git_behind(root, target);
         if behind > 0 {
             info.found = true;
             info.git = true;
             info.behind = behind;
+            info.git_target.append(target);
             info.tag.clear();
             format(info.tag, "git (+", behind, " commit", if behind == 1 { "" } else { "s" }, ")");
             info.page.append(RELEASES_PAGE);
@@ -249,8 +291,8 @@ fn apply<F>(info: const Info&) -> u8[>..] {
     if info.git {
         let root = info.git_root;
         F("Pulling the latest changes with git...");
-        let pull = ["git", "-C", root, "pull", "--ff-only"];
-        if platform::run(pull) != 0 { err.append("git pull failed (local changes or a diverged branch?)"); return err; }
+        let merge = ["git", "-C", root, "merge", "--ff-only", info.git_target];
+        if platform::run(merge) != 0 { err.append("git update failed (local changes or a diverged branch?)"); return err; }
         var exe: u8[>..] = [];
         platform::exe_path(exe);
         for target in ["crabforge_gui", "crabforge"] {
