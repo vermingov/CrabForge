@@ -32,6 +32,7 @@ struct CatalogEntry { store: i64, texture: i64 }
 
 root struct TextureCatalog {
     max_dimension: u32 = 2048,
+    keep_blocks: bool = false,          // catalog_decode_blocks keeps compressed mips (for a GPU)
     stores: StoreInfo[>..] = [],
     paths: u8[>..] = [],
     chunks: ttpf::Chunk[>..] = [],
@@ -121,6 +122,24 @@ fn catalog_decode(c: const TextureCatalog&, hash: u64, out: ttpf::DecodedTexture
     store_view(c, c.stores[e.store], st);
     let err = ttpf::decode(st, c.textures[e.texture], c.max_dimension, out);
     if err.len > 0 { out.rgba.clear(); return false; }
+    out.key = hash;
+    return true;
+}
+
+// catalog_decode, also keeping the texture's compressed mips in `chain`
+// when the catalog keeps blocks, the GPU takes the format (ttpf::gpu_takes)
+// and its size allows.
+fn catalog_decode_blocks(c: const TextureCatalog&, hash: u64, out: ttpf::DecodedTexture&, chain: ttpf::MipChain&) -> bool {
+    out.rgba.clear();
+    chain.level_ends.clear();
+    chain.data.clear();
+    let e = c.map.get(hash);
+    if !e { return false; }
+    var st = ttpf::TtpfStore { .. };
+    store_view(c, c.stores[e.store], st);
+    let t = c.textures[e.texture];
+    let err = ttpf::decode_with_blocks(st, t, c.max_dimension, c.keep_blocks && ttpf::gpu_takes(ttpf::format_of(t)), out, chain);
+    if err.len > 0 { out.rgba.clear(); chain.level_ends.clear(); return false; }
     out.key = hash;
     return true;
 }

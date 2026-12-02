@@ -10,6 +10,7 @@ import mat;
 import math;
 import dictionary;
 import binary;
+import core.ttpf.format;
 import core.model.mesh;
 import core.model.mesh_normals;
 import core.model.tint_palette;
@@ -22,10 +23,19 @@ namespace render;
 // terrain layer uv, tint (rgba bytes). Floats are kept as their bits.
 let STRIDE = 9;
 
-// RGBA8 pixels in MeshMsg.pixels[first..first + 4 * width * height]. A key
-// of 0 is a texture of its own; others are shared between chunks by key
-// and width.
-struct TexRef { key: u64, width: u32, height: u32, first: i64, bytes: i64 }
+// Pixels in MeshMsg.pixels[first..first + bytes]: RGBA8, or with levels > 0
+// the texture's own mips in a compressed format (model::Texture's chain).
+// A key of 0 is a texture of its own; others are shared between chunks by
+// key and width.
+struct TexRef {
+    key: u64,
+    width: u32,
+    height: u32,
+    first: i64,
+    bytes: i64,
+    format: ttpf::TtpfFormat = ttpf::TtpfFormat.Rgba8,
+    levels: i64 = 0,
+}
 
 // One GPU mesh: a C# SceneBatch, or one mesh of an instanced model. Its
 // vertices are vertices[first_vertex * STRIDE..], its indices relative to
@@ -82,7 +92,8 @@ struct MeshMsg {
     level: i64,             // LOD level 0..4: finer levels draw first
     generation: i64,        // older than the view's are dropped
     scene: bool,            // a SINGLE_KEY scene: the camera fits it as a scene, not a model
-    lo: float3,             // the bounds of every vertex, game space
+    piece: i64 = 0,         // a scene sent in pieces (send_pieces): 0 replaces what the key had, later ones add
+    lo: float3,             // the bounds of every vertex of all the pieces, game space
     hi: float3,
     parts: Part[],
     groups: Group[],
@@ -94,8 +105,31 @@ struct MeshMsg {
 }
 
 // A streamed texture at another size, for the texture keyed key and width
-// (TexKey); ok is false when the catalog has no copy.
-struct TexMsg { key: u64, width: u32, size: u32, w: u32, h: u32, ok: bool, rgba: u8[] }
+// (TexKey); ok is false when the catalog has no copy. Its pixels are
+// RGBA8, or `levels` mips of the texture's own chain in a compressed
+// format, from w x h down.
+struct TexMsg {
+    key: u64,
+    width: u32,
+    size: u32,
+    w: u32,
+    h: u32,
+    ok: bool,
+    format: ttpf::TtpfFormat,
+    levels: i64,
+    data: u8[],
+}
+
+// The compressed formats the GPU takes as they are, as bits of a mask
+// (Job.native); 0 for a format that is decoded to RGBA8 first.
+fn native_bit(f: ttpf::TtpfFormat) -> u32 {
+    match f {
+        Bc1 => 1,
+        Bc3 => 2,
+        Bc7 => 4,
+        _ => 0,
+    }
+}
 
 let WHITE: u32 = 0xffffffff;
 
@@ -105,29 +139,143 @@ fn put_vertex(out: u32[>..]&, p: float3, normal: u32, uv: float2, uv1: float2, t
                 binary::bits_of_f32(uv1.y), tint]);
 }
 
-fn bounds_of(d: const MeshData&) -> float3, float3 {
-    var lo = float3 { INF, INF, INF };
-    var hi = float3 { -INF, -INF, -INF };
+// Widens lo..hi to the finite positions of vertex words `v`.
+fn widen(v: const u32[:], lo: float3&, hi: float3&) {
     var i = 0;
-    while i + 2 < d.vertices.len {
-        let p = float3 { binary::f32_of_bits(d.vertices[i]), binary::f32_of_bits(d.vertices[i + 1]),
-                         binary::f32_of_bits(d.vertices[i + 2]) };
+    while i + 2 < v.len {
+        let p = float3 { binary::f32_of_bits(v[i]), binary::f32_of_bits(v[i + 1]), binary::f32_of_bits(v[i + 2]) };
         i += STRIDE;
         if !is_finite(p.x) || !is_finite(p.y) || !is_finite(p.z) { continue; }
         lo = float3 { min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z) };
         hi = float3 { max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z) };
     }
+}
+
+fn bounds_of(d: const MeshData&) -> float3, float3 {
+    var lo = float3 { INF, INF, INF };
+    var hi = float3 { -INF, -INF, -INF };
+    widen(d.vertices, lo, hi);
     return lo, hi;
 }
 
 fn message(d: const MeshData&, view: i64, key: i64, level: i64 = 0, generation: i64 = 0, scene: bool = false) -> MeshMsg {
     let lo, hi = bounds_of(d);
+    return piece_of(d, view, key, level, generation, scene, 0, lo, hi);
+}
+
+// d as piece `piece` of a message whose vertices all lie in lo..hi.
+fn piece_of(d: const MeshData&, view: i64, key: i64, level: i64, generation: i64, scene: bool, piece: i64,
+            lo: float3, hi: float3) -> MeshMsg {
     return MeshMsg {
-        view: view, key: key, level: level, generation: generation, scene: scene, lo: lo, hi: hi,
+        view: view, key: key, level: level, generation: generation, scene: scene, piece: piece, lo: lo, hi: hi,
         parts: copy(d.parts), groups: copy(d.groups), transforms: copy(d.transforms),
         vertices: copy(d.vertices), indices: copy(d.indices), textures: copy(d.textures),
         pixels: copy(d.pixels),
     };
+}
+
+fn clear_mesh_data(d: MeshData&) {
+    d.parts.clear();
+    d.groups.clear();
+    d.transforms.clear();
+    d.vertices.clear();
+    d.indices.clear();
+    d.textures.clear();
+    d.pixels.clear();
+}
+
+// A scene goes to the main thread in pieces of at most this many bytes of
+// vertices and of indices, which it uploads over as many frames as its
+// budget needs; gfx also copies an upload this small through the staging
+// buffer it keeps, where a larger one gets a buffer made for it, at a
+// tenth of the speed.
+let PIECE_BYTES: i64 = 4 << 20;
+
+// Parts first..end of d as one message, with their vertices, indices and
+// textures, and with `groups` all of d's groups and transforms (whose
+// parts must lie in the range).
+fn piece_message(d: const MeshData&, first: i64, end: i64, groups: bool, view: i64, key: i64, level: i64,
+                 generation: i64, scene: bool, piece: i64, lo: float3, hi: float3) -> MeshMsg {
+    var parts: Part[>..] = [];
+    var vertices: u32[>..] = [];
+    var indices: u32[>..] = [];
+    var textures: TexRef[>..] = [];
+    var pixels: u8[>..] = [];
+    var texture_of = dictionary<i32, i32> {};
+    fn texture(t: i32) -> i32 {
+        if t < 0 || t >= d.textures.len { return -1; }
+        let have = texture_of.get(t);
+        if have { return have; }
+        var r = d.textures[t];
+        let at = pixels.len;
+        pixels.append(d.pixels[r.first..r.first + r.bytes]);
+        r.first = at;
+        textures.push(r);
+        let i = (textures.len - 1) as i32;
+        texture_of.insert(t, i);
+        return i;
+    }
+    for p in d.parts[first..end] {
+        var q = p;
+        q.first_vertex = vertices.len / STRIDE;
+        q.first_index = indices.len;
+        vertices.append(d.vertices[p.first_vertex * STRIDE..(p.first_vertex + p.vertex_count) * STRIDE]);
+        indices.append(d.indices[p.first_index..p.first_index + p.index_count]);
+        q.texture = texture(p.texture);
+        q.normal = texture(p.normal);
+        q.mask = texture(p.mask);
+        for k in p.layer_count { q.layers[k] = texture(p.layers[k]); }
+        parts.push(q);
+    }
+    var gs: Group[>..] = [];
+    var ts: float4x4[>..] = [];
+    if groups {
+        for g in d.groups {
+            var h = g;
+            h.first_part -= first;
+            gs.push(h);
+        }
+        ts.append(d.transforms);
+    }
+    return MeshMsg {
+        view: view, key: key, level: level, generation: generation, scene: scene, piece: piece, lo: lo, hi: hi,
+        parts: copy(parts), groups: copy(gs), transforms: copy(ts), vertices: copy(vertices), indices: copy(indices),
+        textures: copy(textures), pixels: copy(pixels),
+    };
+}
+
+// d as messages of at most PIECE_BYTES of vertices and of indices each (a
+// part larger than that alone), handed to SEND in order: runs of the cell
+// batches, then the instanced parts with every group. A texture that parts
+// in several pieces use travels in each. Always at least one message.
+fn send_pieces<SEND>(d: const MeshData&, view: i64, key: i64, level: i64, generation: i64, scene: bool) {
+    let lo, hi = bounds_of(d);
+    var instanced = d.parts.len;
+    for p, i in d.parts { if p.instanced { instanced = i; break; } }
+    for g in d.groups { instanced = min(instanced, g.first_part); }
+    var piece = 0;
+    var first = 0;
+    var vertex_bytes: i64 = 0;
+    var index_bytes: i64 = 0;
+    for p, i in d.parts[..instanced] {
+        let v = p.vertex_count * STRIDE * 4;
+        let x = p.index_count * 4;
+        if i > first && (vertex_bytes + v > PIECE_BYTES || index_bytes + x > PIECE_BYTES) {
+            SEND(piece_message(d, first, i, false, view, key, level, generation, scene, piece, lo, hi));
+            piece++;
+            first = i;
+            vertex_bytes = 0;
+            index_bytes = 0;
+        }
+        vertex_bytes += v;
+        index_bytes += x;
+    }
+    if instanced > first && instanced < d.parts.len {
+        SEND(piece_message(d, first, instanced, false, view, key, level, generation, scene, piece, lo, hi));
+        piece++;
+        first = instanced;
+    }
+    SEND(piece_message(d, first, d.parts.len, true, view, key, level, generation, scene, piece, lo, hi));
 }
 
 // The texture `t` of `s` in d, added once per set texture.
@@ -138,11 +286,25 @@ fn add_texture(d: MeshData&, s: const model::MeshSet&, seen: dictionary<i64, i32
     let tex = s.textures[t];
     let rgba = model::rgba_of(s, tex);
     guard rgba.len == 4 * (tex.width as i64) * tex.height && rgba.len > 0 else { return -1; }
-    let i = d.textures.len as i32;
-    d.textures.push(TexRef { key: tex.key, width: tex.width, height: tex.height, first: d.pixels.len, bytes: rgba.len });
-    d.pixels.append(rgba);
+    let i = push_tex_ref(d, tex, rgba, model::chain_of(s, tex));
     seen.insert(t, i);
     return i;
+}
+
+// The texture as the GPU takes it: its compressed mips when it has them,
+// else its RGBA8 pixels.
+fn push_tex_ref(d: MeshData&, tex: model::Texture, rgba: const u8[:], chain: const u8[:]) -> i32 {
+    var r = TexRef { key: tex.key, width: tex.width, height: tex.height, first: d.pixels.len, bytes: rgba.len };
+    if tex.chain_levels > 0 {
+        r.format = tex.format;
+        r.levels = tex.chain_levels;
+        r.bytes = chain.len;
+        d.pixels.append(chain);
+    } else {
+        d.pixels.append(rgba);
+    }
+    d.textures.push(r);
+    return (d.textures.len - 1) as i32;
 }
 
 // C# ModelViewport.UploadMeshes: one part per mesh, in the mesh's own space,
@@ -212,9 +374,7 @@ fn add_scene_texture(d: MeshData&, sc: world::Scene&, seen: dictionary<i64, i32>
     let tex = sc.textures[t];
     let rgba = world::texture_rgba(sc, tex);
     guard rgba.len == 4 * (tex.width as i64) * tex.height && rgba.len > 0 else { return -1; }
-    let i = d.textures.len as i32;
-    d.textures.push(TexRef { key: tex.key, width: tex.width, height: tex.height, first: d.pixels.len, bytes: rgba.len });
-    d.pixels.append(rgba);
+    let i = push_tex_ref(d, tex, rgba, world::texture_chain(sc, tex));
     seen.insert(t, i);
     return i;
 }
@@ -247,6 +407,10 @@ fn add_batch(d: MeshData&, sc: world::Scene&, seen: dictionary<i64, i32>&,
 fn add_scene(d: MeshData&, sc: world::Scene&) {
     var seen = dictionary<i64, i32> {};
     for b in sc.batches { add_batch(d, sc, seen, b, false); }
+    add_groups(d, sc, seen);
+}
+
+fn add_groups(d: MeshData&, sc: world::Scene&, seen: dictionary<i64, i32>&) {
     var variant = dictionary<i64, int2> {};
     for g in sc.groups {
         let id = g.model << 20 | g.tint;
@@ -265,6 +429,48 @@ fn add_scene(d: MeshData&, sc: world::Scene&) {
                               count: g.transform_count, center: g.center, radius: g.radius, small: g.small });
         d.transforms.append(sc.transforms[g.first_transform..g.first_transform + g.transform_count]);
     }
+}
+
+// The bounds of the vertices add_scene takes from the scene.
+fn scene_bounds(sc: world::Scene&) -> float3, float3 {
+    var lo = float3 { INF, INF, INF };
+    var hi = float3 { -INF, -INF, -INF };
+    fn take(b: world::SceneBatch) { if b.index_count >= 3 && b.vertex_count > 0 { widen(world::batch_vertices(sc, b), lo, hi); } }
+    for b in sc.batches { take(b); }
+    var seen = dictionary<i64, bool> {};
+    for g in sc.groups {
+        if !seen.insert(g.model << 20 | g.tint, true) { continue; }
+        for b in world::merged_batches(sc, g.model, g.tint) { take(b); }
+    }
+    return lo, hi;
+}
+
+// add_scene through `d` in pieces of at most PIECE_BYTES of vertices and of
+// indices (a batch larger than that alone), each handed to SEND as it
+// fills, the instanced parts and their groups in the last: no copy of the
+// whole scene is made. Returns geometry_bytes of them all.
+fn send_scene<SEND>(d: MeshData&, sc: world::Scene&, view: i64, key: i64, level: i64, generation: i64, scene: bool) -> i64 {
+    clear_mesh_data(d);
+    let lo, hi = scene_bounds(sc);
+    var seen = dictionary<i64, i32> {};
+    var piece = 0;
+    var bytes: i64 = 0;
+    fn flush() {
+        bytes += geometry_bytes(d);
+        SEND(piece_of(d, view, key, level, generation, scene, piece, lo, hi));
+        piece++;
+        clear_mesh_data(d);
+        seen.clear();
+    }
+    for b in sc.batches {
+        let full = d.vertices.len * 4 + b.vertex_count * STRIDE * 4 > PIECE_BYTES || (d.indices.len + b.index_count) * 4 > PIECE_BYTES;
+        if d.parts.len > 0 && full { flush(); }
+        add_batch(d, sc, seen, b, false);
+    }
+    if d.parts.len > 0 && sc.groups.len > 0 { flush(); }
+    add_groups(d, sc, seen);
+    flush();
+    return bytes;
 }
 
 // What the chunk costs the GPU, as WorldViewModel.BuildChunk counted it.

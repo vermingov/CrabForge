@@ -44,6 +44,8 @@ struct Item {
 var items: Item[>..];
 var text: u8[>..];
 var filtered: i64[>..];         // rows of `items`, in list order
+var order: i64[>..];            // every row of `items`, in sort_by's order
+var order_sort: i64 = -1;       // the sort `order` is in, -1 when stale
 var counts: i64[9] = [0; 9];
 var group: i64 = 0;             // 0 All Models, k CATEGORIES[k - 1]
 var selected: i64 = -1;         // the current item, a row of `items`
@@ -136,6 +138,7 @@ fn annotate() {
         it.color = c;
     }
     tags_seen = audioplay::tags_stamp();
+    order_sort = -1;
 }
 
 // RefreshAnnotations: names, stars and colours after a tag changed.
@@ -167,20 +170,72 @@ fn tick() {
 fn search_edited() { search_due = clock() + 0.12; }
 
 // The C#'s needle test: DisplayName, Type, Location or Offset ("0x1a2b").
-fn matches(it: Item, needle: const u8[:]) -> bool {
-    var off: u8[>..] = [];
+// `in_archive` remembers the Location test per archive (-1 not yet known);
+// `off` is scratch.
+fn matches(it: Item, needle: const u8[:], in_archive: i8[>..]&, off: u8[>..]&) -> bool {
+    if audioplay::ci_contains(display(it), needle) || audioplay::ci_contains(type_text(it), needle) { return true; }
+    let a = entry(it).archive;
+    if in_archive[a] < 0 { in_archive[a] = if audioplay::ci_contains(location(it), needle) { 1 } else { 0 }; }
+    if in_archive[a] == 1 { return true; }
+    off.clear();
     explorer::hex_offset(off, entry(it).offset);
-    return audioplay::ci_contains(display(it), needle) || audioplay::ci_contains(type_text(it), needle) ||
-           audioplay::ci_contains(location(it), needle) || audioplay::ci_contains(off, needle);
+    return audioplay::ci_contains(off, needle);
 }
 
-fn less(a: Item, b: Item) -> bool {
-    return match sort_by {
-        SORT_TYPE => audioplay::ci_compare(type_text(a), type_text(b)) < 0,
-        SORT_SIZE => entry(b).size < entry(a).size,
-        SORT_LOCATION => audioplay::ci_compare(location(a), location(b)) < 0,
-        _ => audioplay::ci_compare(display(a), display(b)) < 0,
+// A row's place in a sort: a number (size, or the archive's rank by
+// location), or for names and types the first 8 bytes of its folded text,
+// big-endian and zero-padded, with the folded text for ties.
+struct SortKey { item: i64, key: u64, at: i64, len: i64 }
+
+fn prefix_of(folded: const u8[:]) -> u64 {
+    var k: u64 = 0;
+    for i in 8 { k = k << 8 | (if i < folded.len { folded[i] } else { 0 }); }
+    return k;
+}
+
+// Each archive's rank by its path, case-insensitively; archives whose paths
+// compare equal share a rank.
+fn archive_ranks(ranks: i64[>..]&) {
+    var first: i64[>..] = [];
+    first.resize(game::ix.archives.len, -1);
+    var present: i64[>..] = [];
+    for it, i in items {
+        let a = entry(it).archive;
+        if first[a] < 0 { first[a] = i; present.push(a); }
+    }
+    stable_sort(present) { x, y => audioplay::ci_compare(location(items[first[x]]), location(items[first[y]])) < 0 };
+    ranks.resize(game::ix.archives.len, 0);
+    for a, k in present {
+        let same = k > 0 && audioplay::ci_compare(location(items[first[present[k - 1]]]), location(items[first[a]])) == 0;
+        ranks[a] = if k == 0 { 0 } else if same { ranks[present[k - 1]] } else { ranks[present[k - 1]] + 1 };
+    }
+}
+
+// Every row in the order sort_by gives (ci_compare on names, types or
+// locations, largest size first), stable, made once per sort and annotation
+// so a search only filters it.
+fn sort_order() {
+    if order_sort == sort_by { return; }
+    order_sort = sort_by;
+    var folded: u8[>..] = [];
+    var ranks: i64[>..] = [];
+    if sort_by == SORT_LOCATION { archive_ranks(ranks); }
+    var keys: SortKey[>..] = [];
+    for it, i in items {
+        if sort_by == SORT_SIZE { keys.push(SortKey { item: i, key: entry(it).size, at: 0, len: 0 }); continue; }
+        if sort_by == SORT_LOCATION { keys.push(SortKey { item: i, key: ranks[entry(it).archive] as u64, at: 0, len: 0 }); continue; }
+        let at = folded.len;
+        for c in if sort_by == SORT_TYPE { type_text(it) } else { display(it) } { folded.push(audioplay::fold(c)); }
+        keys.push(SortKey { item: i, key: prefix_of(folded[at..]), at: at, len: folded.len - at });
+    }
+    let by_text = sort_by != SORT_SIZE && sort_by != SORT_LOCATION;
+    stable_sort(keys) { a, b =>
+        if sort_by == SORT_SIZE { b.key < a.key }
+        else if a.key != b.key || !by_text { a.key < b.key }
+        else { compare(folded[a.at..a.at + a.len], folded[b.at..b.at + b.len]) < 0 }
     };
+    order.clear();
+    for k in keys { order.push(k.item); }
 }
 
 // ApplyFilterAsync: the group's rows matching the search, sorted; the
@@ -193,13 +248,19 @@ fn apply_filter() {
         list_info.append(EMPTY_INFO);
         return;
     }
+    sort_order();
     let needle = trim(search_applied);
+    var in_archive: i8[>..] = [];
+    in_archive.resize(game::ix.archives.len, -1);
+    var off: u8[>..] = [];
+    // Tested in row order, which reads `items` and `text` front to back.
+    var shown: bool[>..] = [];
+    shown.resize(items.len, false);
     for it, i in items {
         if group > 0 && entry(it).category != CATEGORIES[group - 1] { continue; }
-        if needle.len > 0 && !matches(it, needle) { continue; }
-        filtered.push(i);
+        shown[i] = needle.len == 0 || matches(it, needle, in_archive, off);
     }
-    stable_sort(filtered) { x, y => less(items[x], items[y]) };
+    for i in order { if shown[i] { filtered.push(i); } }
     var still = false;
     for i in filtered { if i == selected { still = true; } }
     if !still { selected = -1; }

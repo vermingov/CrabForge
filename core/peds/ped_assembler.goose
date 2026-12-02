@@ -35,8 +35,9 @@ fn push_texture(set: model::MeshSet&, width: u32, height: u32, key: u64, rgba: c
 
 fn decode_into(set: model::MeshSet&, catalog: model::TextureCatalog&, hash: u64) -> i64 {
     var d = ttpf::DecodedTexture { .. };
-    if !model::catalog_decode(catalog, hash, d) { return -1; }
-    return push_texture(set, d.width, d.height, d.key, d.rgba);
+    var chain = ttpf::MipChain { .. };
+    if !model::catalog_decode_blocks(catalog, hash, d, chain) { return -1; }
+    return model::push_texture(set, d, chain);
 }
 
 fn median(v: u8[>..]&) -> u8 {

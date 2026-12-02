@@ -20,8 +20,10 @@ import core.model.materials;
 import core.model.drawable;
 import core.model.gltf_export;
 import core.model.software_renderer;
+import core.model.mesh_report;
 import core.ttpf.format;
 import core.ttpf.decoder;
+import core.ttpf.texture;
 import tests.check;
 import tests.fixtures;
 namespace model_test;
@@ -78,6 +80,58 @@ fn lod_dictionary() -> u8[>..] {
         put64(sys, geoms, sp(0x1000 + 0x80 * k));
     }
     return sys;
+}
+
+// A meshlet index buffer as the game lays one out: 32-bit counts, each
+// meshlet's first remap as 32 bits at +4 of its 16-byte record, triangles
+// naming their meshlet in the top 11 bits, remaps `width` bytes each. Every
+// meshlet has `per` remaps naming vertices first..first + per (wrapping at
+// `vertices`) and the triangles (i, i + 1, i + 2) over them.
+fn meshlet_buffer(meshlets: i64, per: i64, vertices: i64, width: i64) -> u8[>..] {
+    let tris = per - 2;
+    var ib = zeros(0x0c + 16 * meshlets + 4 * tris * meshlets + width * per * meshlets);
+    put32(ib, 0, meshlets as u32);
+    put32(ib, 4, (tris * meshlets) as u32);
+    put32(ib, 8, (per * meshlets) as u32);
+    let tri0 = 0x0c + 16 * meshlets;
+    let rem0 = tri0 + 4 * tris * meshlets;
+    for m in meshlets {
+        put32(ib, 0x0c + 16 * m + 4, (m * per) as u32);
+        for t in tris {
+            let w = (t as u32) | ((t + 1) as u32) << 7 | ((t + 2) as u32) << 14 | ((m % 2048) as u32) << 21;
+            put32(ib, tri0 + 4 * (m * tris + t), w);
+        }
+        for k in per {
+            let v = ((m * per + k) % vertices) as u32;
+            if width == 4 { put32(ib, rem0 + 4 * (m * per + k), v); } else { put16(ib, rem0 + 2 * (m * per + k), v as! u16); }
+        }
+    }
+    return ib;
+}
+
+// True when the decoded triangles are exactly the ones meshlet_buffer laid out.
+fn meshlets_intact(ib: const u8[:], meshlets: i64, per: i64, vertices: i64) -> bool {
+    var idx: u32[>..] = [];
+    let dropped = model::decode_meshlets(ib, vertices, idx);
+    let tris = per - 2;
+    if dropped != 0 || idx.len != 3 * tris * meshlets { return false; }
+    for m in meshlets {
+        for t in tris {
+            for k in 3 {
+                if idx[3 * (m * tris + t) + k] != ((m * per + t + k) % vertices) as u32 { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+// Big geometries (the _hi fragments): over 65536 triangles and remaps, over
+// 65536 vertices with 32-bit remaps, and over 2048 meshlets.
+fn test_big_meshlets() {
+    check::that(meshlets_intact(meshlet_buffer(4, 10, 40, 2), 4, 10, 40), "meshlets small geometry");
+    check::that(meshlets_intact(meshlet_buffer(600, 120, 60000, 2), 600, 120, 60000), "meshlets over 65536 triangles and remaps");
+    check::that(meshlets_intact(meshlet_buffer(600, 120, 72000, 4), 600, 120, 72000), "meshlets over 65536 vertices, 32-bit remaps");
+    check::that(meshlets_intact(meshlet_buffer(2100, 3, 6300, 2), 2100, 3, 6300), "meshlets past 2048 meshlets");
 }
 
 fn test_lod_format() {
@@ -410,6 +464,25 @@ fn test_catalog() {
     check::that(model::catalog_mips(c, HASH_B, 0, chain) { fmt => false }, "model catalog rgba mips");
     check::that(chain.format == ttpf::TtpfFormat.Rgba8 && chain.level_ends.len == 1, "model catalog rgba chain is one level");
 
+    // A BC1 texture keeps its blocks beside the same decoded pixels; RGBA8 has none.
+    var plain = ttpf::DecodedTexture { .. };
+    check::that(model::catalog_decode(c, HASH_B, plain), "model catalog decodes BC1");
+    var kept = ttpf::DecodedTexture { .. };
+    check::that(model::catalog_decode_blocks(c, HASH_B, kept, chain) && ttpf::level_count(chain) == 0,
+                "model catalog keeps no blocks unless asked");
+    c.keep_blocks = true;
+    check::that(model::catalog_decode_blocks(c, HASH_B, kept, chain), "model catalog decodes BC1 with its blocks");
+    check::that(kept.rgba == plain.rgba && kept.key == HASH_B, "model catalog blocks decode to the same pixels");
+    check::that(chain.format == ttpf::TtpfFormat.Bc1 && ttpf::level_count(chain) > 0, "model catalog keeps the BC1 chain");
+    var with_chain = model::MeshSet { .. };
+    let t = model::push_texture(with_chain, kept, chain);
+    let tex = with_chain.textures[t];
+    check::that(model::rgba_of(with_chain, tex) == plain.rgba, "model set texture keeps its pixels before its chain");
+    check::that(model::chain_of(with_chain, tex) == chain.data, "model set texture chain follows its pixels");
+    check::that(model::catalog_decode_blocks(c, HASH_A, kept, chain) && ttpf::level_count(chain) == 0,
+                "model catalog keeps no chain for RGBA8");
+    c.keep_blocks = false;
+
     // The synthetic drawable with its base colour streamed instead of embedded.
     var sys: u8[>..] = [];
     var gfx: u8[>..] = [];
@@ -435,6 +508,10 @@ fn test_catalog() {
     let r = carve::Res { sys: sys, gfx: gfx };
     var s = model::MeshSet { .. };
     check::eq(model::extract_meshes(r, s, c), 1, "model streamed drawable extracted");
+    var report: u8[>..] = [];
+    model::describe_meshes(r, c, report);
+    check::that(find(report, "  texture hash 1111222233334444 param 0xc8e8c282 32x32 mean rgba ") >= 0
+                && find(report, " stored ") >= 0, str("model mesh report names the stored texture: ", report));
     guard s.meshes.len == 1 else { return; }
     let m = s.meshes[0];
     check::that(m.has_texture_hash && m.texture_hash == HASH_A, "model streamed texture hash");
@@ -472,8 +549,8 @@ fn test_catalog() {
     eq_text(model::write_glb(empty, path), "Nothing to export: no mesh has geometry.", "model empty glb refused");
 }
 
-// C# MaterialFallbackTests: four declared colour slots, none in a catalog.
-fn test_color_candidates() {
+// One shader naming a streamed texture per parameter: names[k] -> hashes[k].
+fn streamed_shader(names: const u32[:], hashes: const u64[:]) -> u8[>..] {
     var sys = zeros(0x540);
     let shader = 0x180;
     let parameters = 0x200;
@@ -482,10 +559,8 @@ fn test_color_candidates() {
     for c, i in "atem" { sys[shader + 4 + i] = c; }
     put64(sys, shader + 0x10, sp(slots));
     put64(sys, shader + 0x20, sp(parameters));
-    let names: u32[4] = [0xc8e8c282, 0x346394ea, 0x0df47048, 0x8e0d63ee];
-    let hashes: u64[4] = [0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444];
-    sys[parameters + 1] = 4;
-    for k in 4 {
+    sys[parameters + 1] = names.len as! u8;
+    for k in names.len {
         put32(sys, parameters + 8 + 8 * k, names[k]);
         put32(sys, parameters + 12 + 8 * k, (4 * k) as u32);
         let texture = 0x300 + 0x40 * k;
@@ -496,14 +571,23 @@ fn test_color_candidates() {
         put64(sys, reference + 8, hashes[k]);
         put32(sys, reference + 0x10, 6);
     }
-    let r = carve::Res { sys: sys, gfx: "" };
+    return sys;
+}
+
+fn shader_material(sys: const u8[:], catalog: const model::TextureCatalog?, cache: model::TextureCache&) -> model::Material {
     let geoms: model::Geometry[1] = [model::Geometry { vertex_buffer: 0, index_buffer: 0, record_off: 0x1000 }];
     var s = model::MeshSet { .. };
     var out: model::Material[>..] = [];
+    model::resolve_materials(carve::Res { sys: sys, gfx: "" }, geoms, catalog, -1, s, out, cache);
+    return if out.len == 1 { out[0] } else { model::Material { .. } };
+}
+
+// C# MaterialFallbackTests: four declared colour slots, none in a catalog.
+fn test_color_candidates() {
+    let names: u32[4] = [0xc8e8c282, 0x346394ea, 0x0df47048, 0x8e0d63ee];
+    let hashes: u64[4] = [0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444];
     var cache = model::TextureCache { .. };
-    model::resolve_materials(r, geoms, null, -1, s, out, cache);
-    guard out.len == 1 else { check::that(false, "model one material per geometry"); return; }
-    let m = out[0];
+    let m = shader_material(streamed_shader(names, hashes), null, cache);
     check::eq(m.candidates_count, 4, "model every declared colour slot is a candidate");
     var in_order = m.candidates_count == 4;
     for k in min(m.candidates_count, 4) {
@@ -513,6 +597,51 @@ fn test_color_candidates() {
     check::that(in_order, "model colour candidates in slot rank order");
     check::that(m.has_stream_hash && m.stream_hash == hashes[0], "model first candidate picked without a catalog");
     check::that(!m.fallback, "model diffuse pick is no fallback");
+}
+
+// A shader naming its diffuse, which the catalog lacks, beside an sRGB
+// dirt map: the dirt map must not become the base colour (C# 0.10.0 took
+// it). Without a named colour slot the sRGB guess still applies.
+fn test_color_no_srgb_guess_beside_diffuse() {
+    let diffuse: u64 = 0xd1ff;
+    let dirt: u64 = 0xd127;
+    var c = model::TextureCatalog { .. };
+    c.textures.push(ttpf::TtpfTexture { hash: dirt, width: 64, height: 64, dxgi_format: 72, virt: 0, d0: 0, d1: 0, loc: 0 });
+    c.map.insert(dirt, model::CatalogEntry { store: 0, texture: 0 });
+
+    let named: u32[2] = [0xc8e8c282, 0x5eed0001];
+    let hashes: u64[2] = [diffuse, dirt];
+    var cache = model::TextureCache { .. };
+    let m = shader_material(streamed_shader(named, hashes), c, cache);
+    check::eq(m.candidates_count, 1, "model declared diffuse keeps only colour slot candidates");
+    check::that(!m.has_stream_hash && m.texture < 0, "model missing diffuse is not replaced by a dirt map");
+
+    let unnamed: u32[1] = [0x5eed0001];
+    let only_dirt: u64[1] = [dirt];
+    var cache2 = model::TextureCache { .. };
+    let g = shader_material(streamed_shader(unnamed, only_dirt), c, cache2);
+    check::that(g.has_stream_hash && g.stream_hash == dirt && g.fallback, "model sRGB guess when no colour slot is named");
+}
+
+// The mesh report of `crabforge meshes` on the synthetic drawable.
+fn test_mesh_report() {
+    var sys: u8[>..] = [];
+    var gfx: u8[>..] = [];
+    fixtures::synthetic_drawable(sys, gfx);
+    var text: u8[>..] = [];
+    model::describe_meshes(carve::Res { sys: sys, gfx: gfx }, null, text);
+    eq_text(text, str("meshes 1\n",
+                      "mesh 0 shader 0x12345678 pass opaque vertices 4 triangles 2 (1 dropped)\n",
+                      "  streams 1:0x26 2:0x21 3:0x42\n",
+                      "  uv slot 3: u 0.000..1.000 v 0.000..1.000, uv area per m2 1.0000, smeared triangles 0/2\n",
+                      "  colours r 255..255 (1) g 0..0 (1) b 0..0 (1) a 255..255 (1)\n",
+                      "  texture embedded 'test_tex' 16x16 mean rgba 255 0 0 255\n"), "model mesh report");
+
+    // v copies u: every triangle's uv collapses onto a line.
+    for i in 4 { put32(gfx, 0xa0 + 8 * i + 4, bytes::u32le(gfx, 0xa0 + 8 * i)); }
+    text.clear();
+    model::describe_meshes(carve::Res { sys: sys, gfx: gfx }, null, text);
+    check::that(find(text, "uv area per m2 0.0000, smeared triangles 2/2") >= 0, str("model mesh report sees smeared uvs: ", text));
 }
 
 let HASH_C: u64 = 0x0123456789abcdef;   // 16x16 RGBA8 inside the fixture's BCPack chunk: never decodes
@@ -579,6 +708,34 @@ fn test_fuzz() {
     check::eq(runs, 300, "model damaged drawables never abort");
 }
 
+// A swizzled BC1 texture embedded in a drawable keeps its three mips beside
+// the same pixels when asked, and none when not.
+fn test_embedded_blocks() {
+    let l, laid = ttpf::create(ttpf::Swizzle.S4K, 4, 4, 3, 8);
+    check::that(laid, "embedded BC1 layout");
+    var gfx: u8[>..] = [];
+    for i in l.total as i64 { gfx.push((i * 37 + (i >> 3)) as! u8); }
+    let sys: u8[0] = [];
+    let r = carve::Res { sys: sys, gfx: gfx };
+    let e = model::EmbeddedTexture { name: "", dxgi: 71, width: 16, height: 16, gfx_off: 0, gfx_len: gfx.len,
+                                     swizzled: true, mips: 3 };
+    var plain: u8[>..] = [];
+    let w, h, mip, ok = model::decode_embedded(r, e, 0, plain);
+    check::that(ok && w == 16 && h == 16 && mip == 0, "embedded BC1 decodes");
+    var px: u8[>..] = [];
+    var chain = ttpf::MipChain { .. };
+    model::decode_embedded_blocks(r, e, 0, false, px, chain);
+    check::that(px == plain && ttpf::level_count(chain) == 0, "embedded BC1 keeps no blocks unless asked");
+    px.clear();
+    model::decode_embedded_blocks(r, e, 0, true, px, chain);
+    check::that(px == plain, "embedded BC1 with blocks decodes the same");
+    check::that(chain.format == ttpf::TtpfFormat.Bc1 && ttpf::level_count(chain) == 3 && chain.data.len == (16 + 4 + 1) * 8,
+                "embedded BC1 keeps its three levels");
+    var again: u8[>..] = [];
+    ttpf::to_rgba(ttpf::TtpfFormat.Bc1, ttpf::level(chain, 0), 16, 16, again);
+    check::that(again == plain, "embedded BC1 chain level 0 is the decoded image");
+}
+
 fn ::test_model() {
     model_test::test_lod_format();
     model_test::test_tint();
@@ -587,6 +744,10 @@ fn ::test_model() {
     model_test::test_number_text();
     model_test::test_bad_input();
     model_test::test_catalog();
+    model_test::test_embedded_blocks();
     model_test::test_color_candidates();
+    model_test::test_big_meshlets();
+    model_test::test_color_no_srgb_guess_beside_diffuse();
+    model_test::test_mesh_report();
     model_test::test_fuzz();
 }

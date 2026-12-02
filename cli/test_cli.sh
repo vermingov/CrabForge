@@ -268,6 +268,17 @@ shader 0 name 0x12345678 pass 0
   param 0xc8e8c282 code 0: embedded 'test_tex' dxgi 28 16x16
   param 0xdeadbeef code 4: value (0.5, -2.25, 0.3333, 0)" "" materials game xa_tower_big_01
 check "materials: not a model" 1 "" "'xml_1000' not in the index." materials game xml_1000
+check "meshes" 0 "meshes 1
+mesh 0 shader 0x12345678 pass opaque vertices 4 triangles 2 (1 dropped)
+  streams 1:0x26 2:0x21 3:0x42
+  uv slot 3: u 0.000..1.000 v 0.000..1.000, uv area per m2 1.0000, smeared triangles 0/2
+  colours r 255..255 (1) g 0..0 (1) b 0..0 (1) a 255..255 (1)
+  texture embedded 'test_tex' 16x16 mean rgba 255 0 0 255" "" meshes game xa_tower_big_01
+check "meshes: not a model" 1 "" "'xml_1000' not in the index." meshes game xml_1000
+check "entities: not a map block" 1 "" "'xml_1000' is not an indexed map block. Try 'crabforge list game MapPlacements'." entities game xml_1000 50
+check "entities" 0 "2 entities within 50 m of xa_tower_big_7000
+xa_tower_big_01  at 10.0 20.0 30.0  level hd  drawn-hd  lod 0  block xa_tower_big_7000
+xa_tower_big_01  at 30.0 40.0 30.0  level hd  drawn-hd  lod 0  block xa_tower_big_7000" "" entities game xa_tower_big_7000 50
 
 if (( fails > 0 )); then echo "$fails check(s) failed"; exit 1; fi
 echo "all checks passed"

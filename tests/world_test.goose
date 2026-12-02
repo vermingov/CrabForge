@@ -12,6 +12,8 @@ import core.carve.resource;
 import core.hashing.joaat;
 import core.world.map_grid;
 import core.world.map_placement;
+import core.world.lod_anchor;
+import core.index.links_cache;
 import core.world.placement_schema;
 import core.world.archetype_defs;
 import core.index.asset_category;
@@ -78,6 +80,40 @@ fn test_grid() {
     let nan = [float4 { NAN, 0.0, 0.0, 10.0 }];
     world::build(g, nan, 200.0) { it };
     check::eq(world::cell_count(g), 0, "grid ignores non-finite bounds");
+
+    // Both fills (a dense count, or sorting when one item lies far away)
+    // give each cell the items covering it, in the order given.
+    var many: float4[>..] = [];
+    var r: i64 = 12345;
+    for i in 300 {
+        r = (r * 1103515245 + 12345) % 2147483648;
+        many.push(float4 { r % 4000 - 2000, (r / 4000) % 4000 - 2000, 0.0, (r / 16000000) % 128 * 3 });
+    }
+    let far = float4 { 9.0e8, 0.0, 0.0, 1.0 };
+    for sorted in [false, true] {
+        var input: float4[>..] = [];
+        input.append(many);
+        if sorted { input.push(far); }
+        world::build(g, input, 200.0) { it };
+        var same = true;
+        var total = 0;
+        for cx: i64 in -12..12 {
+            for cy: i64 in -12..12 {
+                let cell = world::GridCell { cx as i32, cy as i32 };
+                var expect: float4[>..] = [];
+                for b in many {
+                    let lo = world::cell_of(g, float2 { b.x - b.w, b.y - b.w });
+                    let hi = world::cell_of(g, float2 { b.x + b.w, b.y + b.w });
+                    if cx >= lo.x && cx <= hi.x && cy >= lo.y && cy <= hi.y { expect.push(b); }
+                }
+                let got = world::items_of(g, cell);
+                total += got.len;
+                same = same && got.len == expect.len;
+                if same { for b, k in expect { same = same && got[k] == b; } }
+            }
+        }
+        check::that(same && total > 300, if sorted { "grid sorted fill: each cell's covering items in order" } else { "grid dense fill: each cell's covering items in order" });
+    }
 }
 
 fn interior() -> u8[>..] {
@@ -822,6 +858,21 @@ fn test_scene() {
     lodded.child_lod_distance = 10.0;
     check::that(index::is_lod_parent(ml, ix, lodded), "child lod distance marks a lod parent");
 
+    // A block placing a building, its LOD and an SLOD shows only the building;
+    // a LOD-only block shows its finest LODs.
+    var hd = entity(1.0, 0.0, world::LodLevel.Hd);
+    var lod = entity(2.0, 0.0, world::LodLevel.Lod);
+    var slod = entity(3.0, 0.0, world::LodLevel.Slod1);
+    var named_lod = entity(4.0, 0.0, world::LodLevel.Unknown);
+    named_lod.archetype = hashing::joaat("w_pi_sample");
+    named_lod.child_lod_distance = 10.0;
+    var shown: world::MapEntity[>..] = [];
+    index::finest_entities(ml, ix, [lod, hd, slod, named_lod], shown);
+    check::that(shown.len == 1 && shown[0].position.x == 1.0, "a block shows its HD entities only");
+    shown.clear();
+    index::finest_entities(ml, ix, [slod, lod, named_lod], shown);
+    check::that(shown.len == 2 && shown[0].position.x == 2.0 && shown[1].position.x == 4.0, "a LOD-only block shows its finest LODs");
+
     // The models cannot be loaded (the archives do not exist): every one is missing.
     var set = model::MeshSet { .. };
     var sc = world::Scene { .. };
@@ -926,6 +977,160 @@ fn test_scene_end_to_end() {
     check::that(find(json, "\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,10,30,-20,1]") >= 0, "scene glb places the first instance y-up");
 }
 
+// The three-lane transforms give the bits the four-lane fused form did.
+fn test_transform_lanes() {
+    var seed: u32 = 12345;
+    fn next() -> f32 {
+        seed = seed * 1664525 + 1013904223;
+        return ((seed >> 8) / 16777216.0 - 0.5) * 2000.0;
+    }
+    var same = true;
+    for round in 300 {
+        var m = float4x4_identity;
+        for i in 4 { m[i] = float4 { next(), next(), next(), next() } * 0.001; }
+        m[3] = float4 { next(), next(), next(), 1.0 };
+        let p = float3 { next(), next(), next() };
+        let full = world::mad(m[2], p.z, world::mad(m[1], p.y, m[0] * p.x)) + m[3];
+        let normal = world::mad(m[2], p.z, world::mad(m[1], p.y, m[0] * p.x));
+        let a = world::net_transform(p, m);
+        let b = world::net_transform_normal(p, m);
+        fn bits(v: float3) -> u32[3] { [binary::bits_of_f32(v.x), binary::bits_of_f32(v.y), binary::bits_of_f32(v.z)] }
+        same = same && bits(a) == bits(float3 { full.x, full.y, full.z }) && bits(b) == bits(float3 { normal.x, normal.y, normal.z });
+    }
+    check::that(same, "net_transform and net_transform_normal match the four-lane fused form bit for bit");
+}
+
+fn keep_none(hash: u32, radius: f32) -> bool { false }
+fn no_progress(done: i64, total: i64) {}
+
+// Builds with a model cache: the same scene as without one, its model
+// loaded once and kept across builds, also through a build that refuses it.
+fn test_model_cache() {
+    let game = scratch("cache_game");
+    var ix = index::Index { .. };
+    var ml = index::ModelLookup { .. };
+    var mp = world::MapPlacement { .. };
+    scene_game(game, scratch("cache_index"), ix, ml, mp);
+    var src = world::SceneSources { .. };
+    world::resolve_sources(src, mp.entities, ml, ix, game);
+
+    var plain = world::Scene { .. };
+    var plain_set = model::MeshSet { .. };
+    world::build_scene_from(plain, plain_set, mp.entities, src, null, 200.0, null, world::keep_every_model, no_progress);
+
+    var cache = world::ModelCache { .. };
+    var set = model::MeshSet { .. };
+    var sc = world::Scene { .. };
+    world::build_scene_from(sc, set, mp.entities, src, null, 200.0, cache, keep_none, no_progress);
+    check::that(sc.models.len == 0 && cache.models.count == 1 && set.meshes.len == 1, "model cache: a refused model stays cached");
+    for round in 2 {
+        world::build_scene_from(sc, set, mp.entities, src, null, 200.0, cache, world::keep_every_model, no_progress);
+        check::that(set.meshes.len == 1 && cache.models.count == 1, str("model cache: build ", round, " loads nothing again"));
+        check::that(sc.vertices == plain.vertices && sc.indices == plain.indices && sc.pixels == plain.pixels
+                    && sc.batches.len == plain.batches.len && sc.missing_models == plain.missing_models,
+                    str("model cache: build ", round, " bakes what an uncached build does"));
+    }
+    check::that(world::set_bytes(set) > 0, "model cache: the set's bytes are counted");
+    world::clear_model_cache(cache, set);
+    check::that(cache.models.count == 0 && set.meshes.len == 0 && world::set_bytes(set) == 0, "model cache: cleared with its set");
+}
+
+// A LOD family over blocks: an SLOD1 at the origin, its LODs, their HD
+// children, plus an HD with no parent and one whose link resolves 3 km
+// away. Each anchors at its own place clamped into its parent's cell (a
+// level-L cell is 200 << L metres): parent and children then test the same
+// streaming cell, and nothing moves farther than it has to.
+fn test_lod_anchors() {
+    fn link(index: i32) -> i32 { (0xffff0000 | index as u32) as! i32 }
+    let edge: f32 = 799.99;
+    var slod = world::MapPlacement { .. };
+    slod.name = 0x5;
+    slod.entities.push(entity(0.0, 0.0, world::LodLevel.Slod1));
+    slod.entities.push(entity(3000.0, 0.0, world::LodLevel.Lod));
+    var lod = world::MapPlacement { .. };
+    lod.name = 0x6;
+    lod.parent_blocks.push(0x5);
+    lod.entities.push(entity(150.0, 0.0, world::LodLevel.Lod, link(0)));
+    lod.entities.push(entity(900.0, 0.0, world::LodLevel.Lod, link(0)));
+    var hd = world::MapPlacement { .. };
+    hd.name = 0x7;
+    hd.parent_blocks.push(0x6);
+    hd.entities.push(entity(190.0, 0.0, world::LodLevel.Hd, link(0)));
+    hd.entities.push(entity(-30.0, 0.0, world::LodLevel.Hd, link(0)));
+    hd.entities.push(entity(500.0, 0.0, world::LodLevel.Hd));
+    hd.entities.push(entity(905.0, 0.0, world::LodLevel.Hd, link(1)));
+    var far = world::MapPlacement { .. };
+    far.name = 0x8;
+    far.parent_blocks.push(0x5);
+    far.entities.push(entity(20.0, 0.0, world::LodLevel.Hd, link(1)));
+
+    var l = world::LodLinks { .. };
+    world::add_link_block(l, hd);
+    world::add_link_block(l, slod);
+    world::add_link_block(l, lod);
+    world::add_link_block(l, far);
+    world::resolve_anchors(l, 200.0);
+    let a = world::anchors_of(l, 0);
+    let lods = world::anchors_of(l, 2);
+    check::that(world::anchors_of(l, 1)[0].x == 0.0, "lod anchors: a root anchors at itself");
+    check::that(lods[0].x == 150.0, "lod anchors: a LOD inside its parent's cell stays put");
+    check::that(abs(lods[1].x - edge) < 0.001, "lod anchors: a LOD past its parent's cell moves to its edge");
+    check::that(a[0].x == 190.0, "lod anchors: an HD inside its LOD's cell stays put");
+    check::that(a[1].x == 0.0, "lod anchors: an HD past its LOD's cell moves into it");
+    check::that(a[2].x == 500.0, "lod anchors: an HD without parent keeps its place");
+    check::that(abs(a[3].x - edge) < 0.001, "lod anchors: a chain clamps level by level");
+    check::that(world::anchors_of(l, 3)[0].x == 20.0, "lod anchors: a link resolving too far is ignored");
+    // The LOD at 900 moved to 799.99: cells 4 -> 3, 2 -> 1, 1 -> 0 at levels 0-2.
+    var cells: u64[>..] = [];
+    world::changed_cells(l, 2, 200.0, cells);
+    check::that(cells == [world::cell_key(0, 4, 0), world::cell_key(0, 3, 0), world::cell_key(1, 2, 0), world::cell_key(1, 1, 0),
+                          world::cell_key(2, 1, 0), world::cell_key(2, 0, 0)], "lod anchors: the cells a moved LOD changes");
+    cells.clear();
+    world::changed_cells(l, 3, 200.0, cells);
+    check::that(cells.len == 0, "lod anchors: nothing moved, no cell changes");
+    check::that(world::cell_key(0, -1, 0) != world::cell_key(0, 0, -1) && world::cell_key(1, 0, 0) != world::cell_key(0, 0, 0),
+                "lod anchors: cell keys tell level, x and y apart");
+    let b = world::anchored_bounds(l, 0, float4 { 450.0, 0.0, 0.0, 460.0 });
+    check::that(b.x - b.w <= -10.0 && b.x + b.w >= 905.0, "lod anchors: block bounds cover its anchors");
+
+    // Two blocks sharing a name: links to it are not followed.
+    var twin = world::MapPlacement { .. };
+    twin.name = 0x6;
+    twin.entities.push(entity(150.0, 0.0, world::LodLevel.Lod));
+    world::add_link_block(l, twin);
+    world::resolve_anchors(l, 200.0);
+    check::that(world::anchors_of(l, 0)[1].x == -30.0, "lod anchors: an ambiguous block name links nothing");
+}
+
+// The LOD links cached beside the index snapshot: read back as written,
+// refused for an index of another size, a changed game or a damaged file.
+fn test_links_cache() {
+    let root = str(tmp_root(), "/links_game");
+    let dir = str(tmp_root(), "/links_index");
+    make_dir(root);
+    make_dir(dir);
+    var c = index::LinksColumns { .. };
+    c.rows.append([3, 7]);
+    c.first.append([0, 2, 3]);
+    c.anchors.append([float2 { 1.0, 2.0 }, float2 { 3.0, 4.0 }, float2 { -5.0, 6.5 }]);
+    c.bounds.append([float4 { 1.0, 2.0, 3.0, 4.0 }, float4 { 5.0, 6.0, 7.0, 8.0 }]);
+    c.changed.append([world::cell_key(0, 1, 2), world::cell_key(3, -4, 5)]);
+    check::that(index::save_links(c, 10, root, dir), "links cache written");
+    var back = index::LinksColumns { .. };
+    check::that(index::load_links(back, 10, root, dir) && back.rows == c.rows && back.first == c.first
+                && back.anchors == c.anchors && back.bounds == c.bounds && back.changed == c.changed, "links cache read back");
+    check::that(!index::load_links(back, 11, root, dir) && back.rows.len == 0, "links cache refused for another index size");
+    write_file(str(root, "/new.rpf"), "9FPR");
+    check::that(!index::load_links(back, 10, root, dir), "links cache refused after the game changed");
+    check::that(index::save_links(c, 10, root, dir), "links cache rewritten");
+    var path: u8[>..] = [];
+    index::links_path(path, dir, root);
+    var bytes: u8[>..] = [];
+    read_file(path, bytes);
+    write_file(path, bytes[..bytes.len - 3]);
+    check::that(!index::load_links(back, 10, root, dir), "links cache refused when cut short");
+}
+
 fn ::test_world() {
     fixtures::remove_tree(world_test::tmp_root());
     assert(make_dir(world_test::tmp_root()));
@@ -934,10 +1139,14 @@ fn ::test_world() {
     world_test::test_categorizer();
     world_test::test_archetypes();
     world_test::test_tint_and_lod();
+    world_test::test_lod_anchors();
+    world_test::test_links_cache();
     world_test::test_cache();
     world_test::test_index_game();
     world_test::test_scene_batcher();
     world_test::test_scene();
     world_test::test_scene_end_to_end();
+    world_test::test_model_cache();
+    world_test::test_transform_lanes();
     fixtures::remove_tree(world_test::tmp_root());
 }

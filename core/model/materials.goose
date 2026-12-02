@@ -10,6 +10,7 @@ import dictionary;
 import core.carve.resource;
 import core.ttpf.format;
 import core.ttpf.texture;
+import core.ttpf.decoder;
 import core.imaging.alpha_analysis;
 import core.model.mesh;
 import core.model.geometry;
@@ -105,6 +106,7 @@ root struct TextureCache {
     embedded: dictionary<i64, EmbeddedTexture> = dictionary<i64, EmbeddedTexture> {},
     decoded: dictionary<i64, i64> = dictionary<i64, i64> {},
     max_dim: u32 = 0,
+    keep_blocks: bool = false,          // the catalog's: embedded textures keep their compressed mips too
     candidates: ColorCandidate[>..] = [],
 }
 
@@ -115,9 +117,16 @@ fn embedded_texture(r: carve::Res, cache: TextureCache&, s: MeshSet&, tp: i64) -
     let e = cache.embedded.get(tp);
     if e {
         let first = s.pixels.len;
-        let w, h, mip, ok = decode_embedded(r, e, cache.max_dim, s.pixels);
+        var chain = ttpf::MipChain { .. };
+        let w, h, mip, ok = decode_embedded_blocks(r, e, cache.max_dim, cache.keep_blocks, s.pixels, chain);
         if ok {
-            s.textures.push(Texture { width: w, height: h, mip: mip, key: 0, first: first, bytes: s.pixels.len - first });
+            var t = Texture { width: w, height: h, mip: mip, key: 0, first: first, bytes: s.pixels.len - first };
+            if ttpf::level_count(chain) > 0 {
+                t.format = chain.format;
+                t.chain_levels = ttpf::level_count(chain);
+                s.pixels.append(chain.data);
+            }
+            s.textures.push(t);
             index = s.textures.len - 1;
         }
     }
@@ -208,8 +217,15 @@ fn resolve_shader(r: carve::Res, sh: i64, cache: TextureCache&, catalog: const T
         }
     }
     m.hashes_count = s.hashes.len - m.hashes_first;
-    m.candidates_count = cache.candidates.len - m.candidates_first;
     stable_sort(cache.candidates[m.candidates_first..]) { a, b => a.rank < b.rank };
+    // A shader that names its colour slots never borrows another sRGB slot
+    // (dirt, wear, decal) as base colour: C# 0.9 cleared the sRGB rank here,
+    // 0.10.0 dropped that and painted such meshes with their dirt maps.
+    // (Sorted, so the sRGB ones are a tail left out of the count.)
+    m.candidates_count = cache.candidates.len - m.candidates_first;
+    if declares_color {
+        m.candidates_count = cache.candidates[m.candidates_first..].count() { it.rank < SRGB_RANK };
+    }
 
     if normal_tp >= 0 { m.normal = embedded_texture(r, cache, s, normal_tp); }
     m.shader = r.u32at(sh);
@@ -287,6 +303,7 @@ fn resolve_materials(r: carve::Res, geoms: const Geometry[:], catalog: const Tex
     if count == 0 { return; }
 
     cache.max_dim = if catalog { catalog.max_dimension } else { 0 };
+    cache.keep_blocks = if catalog { catalog.keep_blocks } else { false };
     read_embedded(r, find_embedded_dictionary(r, array_off, count), cache.embedded);
 
     var shaders: Material[>..] = [];

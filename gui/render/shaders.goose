@@ -64,7 +64,10 @@ let MESH_INSTANCED_VS = embed_shader("vert", MESH_INPUTS, """
     }
     """);
 
-let MESH_FS = embed_shader("frag", FINISH, """
+// The mesh fragment shader. MESH_SOLID_FS is the same without its discards,
+// for opaque draws that are not cut out: a shader that can discard makes
+// the GPU shade a fragment before its depth test, so hidden ones cost too.
+let MESH_FS_SOURCE = """
     layout(location = 0) in vec3 v_world;
     layout(location = 1) in vec3 v_normal;
     layout(location = 2) in vec2 v_uv;
@@ -121,9 +124,13 @@ let MESH_FS = embed_shader("frag", FINISH, """
             base = vec4(mix(near_mix, far_mix, w.g), 1.0);
         }
         base.rgb *= v_tint;
+        #ifndef SOLID
         if (cutout && base.a < 0.5) discard;
+        #endif
         if (blend) base.a *= v_alpha;
+        #ifndef SOLID
         if (blend && base.a < 0.02) discard;
+        #endif
         vec3 albedo = pow(base.rgb, vec3(2.2));
 
         vec3 v = normalize(u_eye.xyz - v_world);
@@ -157,14 +164,19 @@ let MESH_FS = embed_shader("frag", FINISH, """
         float a = blend ? base.a : 1.0;
         result = vec4(finish(color) * a, a);
     }
-    """);
+    """;
 
+let MESH_FS = embed_shader("frag", FINISH, MESH_FS_SOURCE);
+let MESH_SOLID_FS = embed_shader("frag", "#define SOLID", FINISH, MESH_FS_SOURCE);
+
+// The sky at the far plane, drawn after the opaque meshes, so only the
+// pixels they leave are shaded.
 let SKY_VS = embed_shader("vert", """
     layout(location = 0) out vec2 v_ndc;
     void main() {
         vec2 p = vec2(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0);
         v_ndc = p;
-        gl_Position = vec4(p, 0.0, 1.0);
+        gl_Position = vec4(p, 1.0, 1.0);
     }
     """);
 

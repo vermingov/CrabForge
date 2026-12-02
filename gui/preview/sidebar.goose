@@ -11,6 +11,7 @@
 import std;
 import vec;
 import core.index.game_index;
+import core.index.model_lookup;
 import core.index.asset_category;
 import core.world.ordinal;
 import core.world.scene;
@@ -197,9 +198,11 @@ fn take_placement(d: const PlacementDone&) {
         return;
     }
     viewer::placement_summary(placement_summary, d.entities, d.rooms, d.portals, d.sets);
+    var shown: world::MapEntity[>..] = [];
+    index::finest_entities(game::ml, game::ix, d.entities, shown);
     var src = world::SceneSources {};
-    world::resolve_sources(src, d.entities, game::ml, game::ix, game::root);
-    let j = scene_job(d.entities, src);
+    world::resolve_sources(src, shown, game::ml, game::ix, game::root);
+    let j = scene_job(shown, src);
     send(j);
 }
 

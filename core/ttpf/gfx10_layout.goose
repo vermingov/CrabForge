@@ -6,6 +6,7 @@
 // the "mip tail", each at a fixed position inside that block.
 
 import std;
+import core.ttpf.format;
 namespace ttpf;
 
 enum Swizzle { S4K, D64K }
@@ -208,21 +209,53 @@ fn addr(l: const Gfx10Layout&, m: i64, s: u32, px: u32, py: u32) -> u64 {
     return base + blk * l.block_bytes + in_block(l, px % l.block_width, py % l.block_height) * l.bpe;
 }
 
+// The in-block address bits each x (or y) within a block contributes: an
+// address is the OR of the two, since every bit comes from one of them.
+fn axis_bits(l: const Gfx10Layout&, is_x: bool, n: u32, out: u32[>..]&) {
+    out.clear();
+    for v: u32 in 0..n {
+        var a: u32 = 0;
+        for e, k in l.eq {
+            if e.is_x == is_x { a |= ((v >> e.bit) & 1) << k; }
+        }
+        out.push(a);
+    }
+}
+
 // Mip m of one slice in row-major element order. Elements whose address
 // falls outside `src` (a short read) stay zero.
 fn untile_slice(l: const Gfx10Layout&, src: const u8[:], m: i64, slice: u32, out: u8[>..]&) {
     let p = l.mips[m];
     let b = l.bpe as i64;
     let start = out.len;
-    push_n(out, 0 as u8, (p.width as i64) * p.height * b);
+    push_zeros(out, (p.width as i64) * p.height * b);
+    var xs: u32[>..] = [];
+    var ys: u32[>..] = [];
+    axis_bits(l, true, l.block_width, xs);
+    axis_bits(l, false, l.block_height, ys);
+    let base = level_start(l, m, slice) as i64;
+    let block_size = l.block_bytes as i64;
+    let pitch = div_ceil(p.width, l.block_width) as i64;
+    let bw_mask = l.block_width - 1;
+    let bw_shift = ilog2(l.block_width) as u32;
+    let bh_mask = l.block_height - 1;
+    var d = start;
     for py: u32 in 0..p.height {
+        // addr(): a tail mip sits at (tail_x, tail_y) of the one block; others tile blocks.
+        var row = base;
+        var x0 = 0 as u32;
+        if p.is_tail {
+            row += ys[((py + p.tail_y) & bh_mask) as i64] * b;
+            x0 = p.tail_x;
+        } else {
+            row += (py / l.block_height) * pitch * block_size + ys[(py & bh_mask) as i64] * b;
+        }
         for px: u32 in 0..p.width {
-            let s = addr(l, m, slice, px, py);
-            if s + l.bpe <= src.len {
-                let d = start + ((py as i64) * p.width + px) * b;
-                let si = s as i64;
-                out[d..d + b].copy_from(src[si..si + b]);
-            }
+            let x = px + x0;
+            var s = row + xs[(x & bw_mask) as i64] * b;
+            if !p.is_tail { s += (x >> bw_shift) * block_size; }
+            if s + b <= src.len { out[d..d + b].move_from(src[s..s + b]); }
+            d += b;
         }
     }
 }

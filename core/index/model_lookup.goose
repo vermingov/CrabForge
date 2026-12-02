@@ -88,6 +88,19 @@ fn is_lod_parent(ml: ModelLookup&, ix: Index&, e: world::MapEntity) -> bool {
     return false;
 }
 
+// The entities a block shows on its own: only its finest detail level, so
+// an HD building and the LOD shell standing in for it are not both drawn.
+// A LOD-only block keeps its finest LODs. (The C# preview drew them all.)
+fn finest_entities(ml: ModelLookup&, ix: Index&, entities: const world::MapEntity[:], out: world::MapEntity[>..]&) {
+    fn level(e: world::MapEntity) -> i32 {
+        if !is_lod_parent(ml, ix, e) { return 0; }
+        return if world::has_lod_level(e) { world::depth(e) } else { 1 };
+    }
+    var finest: i32 = 0x7fffffff;
+    for e in entities { finest = min(finest, level(e)); }
+    for e in entities { if level(e) == finest { out.push(e); } }
+}
+
 fn model_radius(ml: ModelLookup&, archetype: u32) -> f32, bool {
     let d = ml.archetypes.get(archetype);
     if d && d.radius > 0.0 { return d.radius, true; }

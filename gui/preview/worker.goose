@@ -99,7 +99,7 @@ fn model_done(load: i64, set: const model::MeshSet&, all: const i64[:]) -> Model
 }
 
 thread_fn preview_worker() {
-    var catalog = model::TextureCatalog {};
+    var catalog = model::TextureCatalog { keep_blocks: true };
     var catalog_root: u8[>..] = [];
     var catalog_generation: i64 = -1;
     var set = model::MeshSet {};
@@ -135,7 +135,7 @@ thread_fn preview_worker() {
         }
         var d = render::MeshData {};
         render::add_mesh_set(d, set);
-        qput(render::message(d, render::VIEW_PREVIEW, render::SINGLE_KEY, 0, j.generation));
+        render::send_pieces(d, render::VIEW_PREVIEW, render::SINGLE_KEY, 0, j.generation, false) { m => qput(m); };
         qput(model_done(j.load, set, triangles));
         set.meshes.clear();
         set.meshes.append(all);
@@ -180,10 +180,9 @@ thread_fn preview_worker() {
         fn keep(hash: u32, radius: f32) -> bool { true }
         fn progress(done: i64, total: i64) {}
         catalog.max_dimension = SCENE_TEXTURE_SIZE;
-        world::build_scene_from(sc, scene_set, j.entities, src, catalog, SCENE_BATCH_CELL, keep, progress);
+        world::build_scene_from(sc, scene_set, j.entities, src, catalog, SCENE_BATCH_CELL, null, keep, progress);
         var d = render::MeshData {};
-        if sc.instances.len > 0 { render::add_scene(d, sc); }
-        qput(render::message(d, render::VIEW_PREVIEW, render::SINGLE_KEY, 0, j.generation, true));
+        render::send_scene(d, sc, render::VIEW_PREVIEW, render::SINGLE_KEY, 0, j.generation, true) { m => qput(m); };
         qput(SceneDone { load: j.load, models: sc.models.len, missing: sc.missing_models });
     }
 

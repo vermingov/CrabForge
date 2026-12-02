@@ -321,3 +321,21 @@ uint32_t cf_adler32(uint32_t adler, const uint8_t *p, int64_t n)
     }
     return (uint32_t)(b << 16 | a);
 }
+
+/* The machine's physical memory in bytes; 0 when it cannot be told. */
+#ifdef _WIN32
+int64_t cf_physical_memory(void)
+{
+    MEMORYSTATUSEX s;
+    s.dwLength = sizeof s;
+    return GlobalMemoryStatusEx(&s) ? (int64_t)s.ullTotalPhys : 0;
+}
+#else
+#include <unistd.h>
+int64_t cf_physical_memory(void)
+{
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? (int64_t)pages * size : 0;
+}
+#endif

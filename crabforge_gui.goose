@@ -16,6 +16,7 @@ import gui.radio.sim;
 import gui.viewer.viewer;
 import gui.explorer.actions;
 import gui.pages.world;
+import gui.pacing;
 
 fn main() {
     // [game folder] [--open name] [--world name] [--time hours]
@@ -70,6 +71,7 @@ fn main() {
     if folder.len > 0 { game::open_folder(folder); }
     var dark = !s.dark;
     var drawn = 0;
+    var pacer = pacing::Pacer {};
     while gfx::frame() {
         if dark != s.dark { theme::apply(ctx, s.dark); dark = s.dark; }
         app::input(ctx);
@@ -85,10 +87,14 @@ fn main() {
         app::frame(s, ctx);
         audioplay::poll();
         radiosim::poll();
-        let bg = theme::pal.surface;
-        gfx::begin_screen(float4 { bg.r / 255.0, bg.g / 255.0, bg.b / 255.0, 1.0 });
-        gfx::end_pass();
-        ui::render(ctx);
+        // A frame that looks as the last one is left undrawn once the window
+        // has been still a while, and gfx then waits for input (gui/pacing).
+        if pacing::wants_draw(pacer, ctx, gfx::time(), pacing::busy(s.started, gfx::time())) || drawn + 1 == frames {
+            let bg = theme::pal.surface;
+            gfx::begin_screen(float4 { bg.r / 255.0, bg.g / 255.0, bg.b / 255.0, 1.0 });
+            gfx::end_pass();
+            ui::render(ctx);
+        }
         drawn++;
         if s.quit || drawn == frames { break; }
     }

@@ -50,8 +50,8 @@ fn decode_color_block(b: const u8[:], bc1: bool, px: u8[64]&) {
     pal[11] = 255;
     pal[15] = if three { 0 } else { 255 };
     for i in 16 {
-        let ci = ((indices >> (2 * i)) & 3) as i64;
-        px[i * 4..i * 4 + 4].copy_from(pal[ci * 4..ci * 4 + 4]);
+        let ci = ((indices >> (2 * i)) & 3) as i64 * 4;
+        set_pixel(px, i, pal[ci], pal[ci + 1], pal[ci + 2], pal[ci + 3]);
     }
 }
 
@@ -147,10 +147,19 @@ fn subset_of(i: i64, subsets: i64, partition: i64) -> i64 {
     return 0;
 }
 
+// The anchor pixels of a partition besides pixel 0 (-1: none): they store one index bit fewer.
+fn anchors(subsets: i64, partition: i64) -> i64, i64 {
+    if subsets == 2 { return ANCHORS2[partition], -1; }
+    if subsets == 3 { return ANCHORS3_2[partition], ANCHORS3_3[partition]; }
+    return -1, -1;
+}
+
 // One index per pixel, read in order; each subset's anchor pixel stores one bit fewer.
 fn read_indices(c: BitCursor&, bits: i64, subsets: i64, partition: i64, out: u8[16]&) {
-    for i in 16 {
-        let n = if is_anchor(i, subsets, partition) { bits - 1 } else { bits };
+    let a1, a2 = anchors(subsets, partition);
+    out[0] = take(c, bits - 1) as u8;
+    for i in 1..16 {
+        let n = if i == a1 || i == a2 { bits - 1 } else { bits };
         out[i] = take(c, n) as u8;
     }
 }
@@ -231,17 +240,30 @@ fn decode_bc7_block(b: const u8[:], px: u8[64]&) {
         if swapped { BC7_INDEX_BITS[mode] } else { second_bits }
     } else if alpha_bits > 0 { BC7_INDEX_BITS[mode] } else { 0 };
 
-    for i in 16 {
-        let s = subset_of(i, subsets, partition);
-        let ci = if swapped { second[i] } else { first[i] };
-        let ai = if second_bits == 0 { first[i] } else if swapped { first[i] } else { second[i] };
-        var out: u8[4] = [0; 4];
+    // Every value an index can pick, per subset: rgb at (s * 16 + k) * 4 + ch, alpha at s * 16 + k.
+    var colors: u8[192] = [0; 192];
+    var alphas: u8[48] = [0; 48];
+    let cw = weights(color_bits);
+    let aw = weights(alpha_index_bits);
+    for s in subsets {
         for ch in 3 {
-            out[ch] = bptc_interpolate(ep[s * 8 + ch], ep[s * 8 + 4 + ch], ci, color_bits) as u8;
+            let e0 = ep[s * 8 + ch] as i64;
+            let e1 = ep[s * 8 + 4 + ch] as i64;
+            for w, k in cw { colors[(s * 16 + k) * 4 + ch] = (((64 - w) * e0 + w * e1 + 32) >> 6) as u8; }
         }
-        out[3] = if alpha_index_bits == 0 { ep[s * 8 + 3] } else {
-            bptc_interpolate(ep[s * 8 + 3], ep[s * 8 + 7], ai, alpha_index_bits) as u8
-        };
+        let a0 = ep[s * 8 + 3] as i64;
+        let a1 = ep[s * 8 + 7] as i64;
+        if alpha_index_bits == 0 { alphas[s * 16] = ep[s * 8 + 3]; }
+        for w, k in aw { alphas[s * 16 + k] = (((64 - w) * a0 + w * a1 + 32) >> 6) as u8; }
+    }
+
+    let part = if subsets == 3 { PARTITIONS3[partition * 16..partition * 16 + 16] } else { PARTITIONS2[partition * 16..partition * 16 + 16] };
+    for i in 16 {
+        let s = if subsets == 1 { 0 } else { part[i] as i64 };
+        let ci = if swapped { second[i] } else { first[i] };
+        let ai = if alpha_index_bits == 0 { 0 } else if second_bits == 0 || swapped { first[i] } else { second[i] };
+        let at = (s * 16 + ci) * 4;
+        var out: u8[4] = [colors[at], colors[at + 1], colors[at + 2], alphas[s * 16 + ai]];
         if rotation != 0 {
             let r = (rotation - 1) as i64;
             let t = out[r];
@@ -250,6 +272,11 @@ fn decode_bc7_block(b: const u8[:], px: u8[64]&) {
         }
         set_pixel(px, i, out[0], out[1], out[2], out[3]);
     }
+}
+
+// The interpolation weights of `bits`-bit indices; none for 0 bits.
+fn weights(bits: i64) -> const i64[:] {
+    return match bits { 2 => WEIGHTS2[..], 3 => WEIGHTS3[..], 4 => WEIGHTS4[..], _ => WEIGHTS4[0..0] };
 }
 
 // BC6H mode numbers are BCnEncoder's block types: the low 2 bits when they
@@ -473,19 +500,18 @@ fn decode_bcn(fmt: TtpfFormat, data: const u8[:], w: i64, h: i64, out: u8[>..]&)
     let bpe = bytes_per_elem(fmt) as i64;
     let blocks_wide = (w + 3) / 4;
     let base = out.len;
-    push_n(out, 0 as u8, w * h * 4);
+    push_zeros(out, w * h * 4);
     var px: u8[64] = [0; 64];
     for by in (h + 3) / 4 {
+        let rows = min(4, h - by * 4);
         for bx in blocks_wide {
             let at = (by * blocks_wide + bx) * bpe;
             decode_block(fmt, data[at..at + bpe], px);
-            for i in 16 {
-                let x = bx * 4 + i % 4;
-                let y = by * 4 + i / 4;
-                if x < w && y < h {
-                    let o = base + (y * w + x) * 4;
-                    out[o..o + 4].copy_from(px[i * 4..i * 4 + 4]);
-                }
+            // The block's rows, clipped to the image.
+            let n = min(4, w - bx * 4) * 4;
+            for r in rows {
+                let o = base + ((by * 4 + r) * w + bx * 4) * 4;
+                out[o..o + n].move_from(px[r * 16..r * 16 + n]);
             }
         }
     }

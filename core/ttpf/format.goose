@@ -31,6 +31,29 @@ fn from_dxgi(f: u32) -> TtpfFormat {
     }
 }
 
+let ZEROS: u8[4096] = [0; 4096];
+
+// push_n(out, 0, n) in 4 KB copies: push_n stores byte by byte, and
+// resize would count as shrinking `out` for every caller's borrows.
+fn push_zeros(out: u8[>..]&, n: i64) {
+    var left = n;
+    while left > 0 {
+        let k = min(left, ZEROS.len);
+        out.append(ZEROS[..k]);
+        left -= k;
+    }
+}
+
+// The compressed formats GPUs sample as they are (gfx BC1, BC3 and BC7).
+fn gpu_takes(f: TtpfFormat) -> bool { f == TtpfFormat.Bc1 || f == TtpfFormat.Bc3 || f == TtpfFormat.Bc7 }
+
+// Bytes of level k of a w x h mip chain of 4x4 blocks of format f.
+fn block_level_bytes(f: TtpfFormat, w: u32, h: u32, k: i64) -> i64 {
+    let bw = (max(w >> k, 1) + 3) / 4;
+    let bh = (max(h >> k, 1) + 3) / 4;
+    return (bw as i64) * bh * bytes_per_elem(f);
+}
+
 // Pixels per element side: 4 for the block-compressed formats.
 fn block_dim(f: TtpfFormat) -> u32 {
     match f {

@@ -5,6 +5,7 @@ benchmark. Never game files: every archive, store and resource is built here.
   python3 -I cli/fixture.py small  GAME TTPF_FIXTURE   the folder cli/test_cli.sh checks
   python3 -I cli/fixture.py random GAME SEED [SCALE]   a randomized folder (cli/parity.sh)
   python3 -I cli/fixture.py bench  GAME GIGABYTES      large archives (cli/bench.sh)
+  python3 -I cli/fixture.py world  GAME [SEED]         a 6 km map world (tools/bench/world.sh)
 
 Archives are RPF9 headers followed by an unreadable table of contents and
 the files the carver finds by scanning: zlib streams (resources split into
@@ -726,28 +727,34 @@ def layout_total(sw, w, h, mips, bpe, slices=1):
     return off * max(slices, 1)
 
 
-def ttpf_store(rng, count, big=False, pixels=None, level=6, formats=None, side=None, codecs=None):
+def ttpf_store(rng, count, big=False, pixels=None, level=6, formats=None, side=None, codecs=None, specs=None):
     """An RDS5 store: textures of every decodable format, tile mode and a
     few mip counts, one chunk each (raw, zlib, or flagged as a BCPack codec
     nothing decodes), the textures' layouts back to back in virtual space.
-    `formats`, `side` and `codecs` (flags) narrow it down for the benchmark."""
+    `formats`, `side` and `codecs` (flags) narrow it down for the benchmark;
+    `specs` lists exact textures as (hash, dxgi, width, height, mips)."""
     textures = []
     chunks = []
     virt = 0x1000
-    for i in range(count):
-        dxgi = rng.choice(formats or list(FORMATS))
+    for i in range(len(specs) if specs else count):
+        if specs:
+            hsh, dxgi, w, h, mips = specs[i]
+        else:
+            dxgi = rng.choice(formats or list(FORMATS))
         bd, bpe = FORMATS[dxgi]
         sizes = [64, 128, 256, 512, 1024, 2048] if big else [4, 8, 16, 32, 64, 128, 256]
-        w, h = (side, side) if side else (rng.choice(sizes), rng.choice(sizes))
+        if not specs:
+            w, h = (side, side) if side else (rng.choice(sizes), rng.choice(sizes))
         tile = rng.choice([0, 1, 1, 2, 3])
         sw = "D64K" if tile == 0 else "S4K"
-        mips = rng.randint(1, min(6, (max(w, h)).bit_length()))
+        if not specs:
+            mips = rng.randint(1, min(6, (max(w, h)).bit_length()))
         total = layout_total(sw, -(-w // bd), -(-h // bd), mips, bpe)
-        declared = mips if rng.random() < 0.85 else max(1, mips - 1)
+        declared = mips if specs or rng.random() < 0.85 else max(1, mips - 1)
         d0 = (w - 1) | (h - 1) << 14 | (declared - 1) << 28
         d1 = dxgi << 3 | tile << 24
         loc = (virt - 0x1000) // 0x1000
-        textures.append((rng.getrandbits(64), d0, d1, loc))
+        textures.append((hsh if specs else rng.getrandbits(64), d0, d1, loc))
         data = pixels(total) if pixels else rng.randbytes(total)
         codec = rng.random()
         flags = rng.choice(codecs) if codecs else 0x00 if codec < 0.45 else 0x01 if codec < 0.9 else 0x08
@@ -998,6 +1005,450 @@ def bench_game(game, gigabytes):
     big.close()
 
 
+# --- the world benchmark folder ------------------------------------------------------
+#
+# A 6 km map laid out like the game's: 16 regions of 1.5 km, each an archive of
+# its own buildings, LOD models and map blocks; HD blocks of 125 m whose
+# entities point at LOD entities, LOD blocks of 750 m under SLOD1, SLOD2 and
+# SLOD3 blocks; shared prop archives; interiors; archetype definitions with
+# radii and LOD distances; and TTPF stores of BC1/BC3/BC5/BC7 textures with
+# full mip chains, Gfx10-tiled, that the drawables name by hash.
+
+Q24 = (1 << 24) - 1
+WORLD_SIZE = 6000.0
+REGION = 1500.0
+HD_CELL = 125.0
+REGION_CODES = ["dt1", "ss1", "kt1", "id2", "hw1", "ap1", "ch1", "po1", "cs2", "sm1", "vb1", "bh1", "ma1", "sc1",
+                "cy1", "pa1"]
+# Per class: vertex count range (log-uniform), radius range (m), LOD distance range (m).
+CLASSES = {
+    "small": ((150, 1200), (0.5, 5.0), (60, 120)),
+    "mid": ((800, 5000), (5.0, 15.0), (120, 250)),
+    "large": ((3000, 30000), (15.0, 60.0), (250, 500)),
+    "lod": ((300, 3000), (40.0, 110.0), (750, 1500)),
+    "slod1": ((1000, 6000), (350.0, 550.0), (1600, 1600)),
+    "slod2": ((2000, 8000), (700.0, 1100.0), (3200, 3200)),
+    "slod3": ((3000, 12000), (1400.0, 2200.0), (6000, 6000)),
+}
+GEOMETRY_VERTICES = 16000
+DIFFUSE = 0xc8e8c282
+BUMP = 0x1e77bf4c
+LEVEL = {"hd": 0, "lod": 1, "slod1": 2, "slod2": 3, "slod3": 4, "orphan": 5}
+
+
+def octa(x, y, z):
+    """A unit normal as the 10:10 octahedral word decode_mesh reads (bit 31: valid)."""
+    s = abs(x) + abs(y) + abs(z) or 1.0
+    px, py = x / s, y / s
+    if z < 0:
+        px, py = (1 - abs(py)) * (1 if px >= 0 else -1), (1 - abs(px)) * (1 if py >= 0 else -1)
+    q = lambda v: min(1023, max(0, int(round((v + 1) * 0.5 * 1023))))
+    return q(px) | q(py) << 10 | 1 << 31
+
+
+def dome(cols, rows):
+    """A unit dome, `cols` around (the seam column repeated) and `rows` up, as
+    a quantized vertex blob (positions, colours, normals, uvs) and a meshlet
+    index buffer with one meshlet per pair of rows."""
+    from array import array
+    pos, nrm, uv = array("Q"), array("I"), array("h")
+    for r in range(rows):
+        phi = r / (rows - 1) * 1.45
+        z, ring = math.sin(phi), math.cos(phi)
+        for c in range(cols):
+            th = 2 * math.pi * c / (cols - 1)
+            x, y = ring * math.cos(th), ring * math.sin(th)
+            xq, yq, zq = int((x + 1) * 0.5 * Q24), int((y + 1) * 0.5 * Q24), int(z * 65535)
+            pos.append((xq & 0xff) | (yq & 0xff) << 8 | (xq >> 8) << 16 | (yq >> 8) << 32 | zq << 48)
+            nrm.append(octa(x, y, z))
+            uv.extend((int(c / (cols - 1) * 3.9 * 8192), int(r / (rows - 1) * 3.9 * 8192)))
+    n = cols * rows
+    col_at = 0x80 + 8 * n
+    nrm_at = col_at + 4 * n
+    uv_at = nrm_at + 4 * n
+    head = bytearray(0x80)
+    u32(head, 0, 0x4042)  # slot 0: quantized positions at 0x80
+    u32(head, 4, (col_at // 2) << 8 | 0x26)
+    u32(head, 8, (nrm_at // 2) << 8 | 0x21)
+    u32(head, 12, (uv_at // 2) << 8 | 0x28)
+    u32(head, 0x6c, 2)
+    vb = bytes(head) + pos.tobytes() + b"\xc0\xc0\xc0\xff" * n + nrm.tobytes() + uv.tobytes()
+    lets = rows - 1
+    tris = array("I")
+    for k in range(lets):
+        for c in range(cols - 1):
+            tris.extend((c | (c + 1) << 7 | (cols + c) << 14 | k << 21,
+                         (c + 1) | (cols + c + 1) << 7 | (cols + c) << 14 | k << 21))
+    remap = array("H", (k * cols + i for k in range(lets) for i in range(2 * cols)))
+    ib = bytearray(0x0c + 16 * lets)
+    u16(ib, 0, lets); u16(ib, 4, len(tris)); u16(ib, 8, len(remap))
+    for k in range(lets):
+        u16(ib, 0x10 + 16 * k, k * 2 * cols)
+    return vb, bytes(ib) + tris.tobytes() + remap.tobytes()
+
+
+def mesh_template(vertices):
+    """Geometries of about `vertices` in all, at most GEOMETRY_VERTICES each."""
+    parts = max(1, -(-vertices // GEOMETRY_VERTICES))
+    each = vertices // parts
+    cols = max(8, min(64, int(math.sqrt(each))))
+    rows = max(4, each // cols)
+    g = dome(cols, rows)
+    return [g] * parts
+
+
+def scaled(vb, radius, height):
+    b = bytearray(vb)
+    struct.pack_into("<3f", b, 0x60, -radius, -radius, 0.0)
+    struct.pack_into("<3f", b, 0x70, 2 * radius / Q24, 2 * radius / Q24, height / 65535)
+    return bytes(b)
+
+
+class Page:
+    """A system page laid out front to back; offsets 16-aligned."""
+
+    def __init__(self):
+        self.b = bytearray(0x100)
+        self.b[0x10:0x18] = b"0DRP" + struct.pack("<I", 0x2b)
+
+    def alloc(self, n, align=16):
+        at = (len(self.b) + align - 1) & ~(align - 1)
+        self.b += bytes(at + n - len(self.b))
+        return at
+
+
+def gput(gfx, data, align=16):
+    gfx += bytes((-len(gfx)) % align)
+    at = len(gfx)
+    gfx += data
+    return at
+
+
+def world_drawable(name, parts, shaders, embedded=None, hashes=None):
+    """A drawable, or with several `parts` a dictionary of them (child name
+    hashes in `hashes`), sharing one shader group. A part is a list of
+    (vertex blob, index buffer, shader index); a shader a list of
+    (parameter hash, ("stream", texture hash) or ("embedded",)); `embedded`
+    is (dxgi, width, height, mips, bytes) of the dictionary's one texture."""
+    s = Page()
+    gfx = bytearray()
+    sg = s.alloc(0x20)
+    etp = None
+    if embedded:
+        d = s.alloc(0x40)
+        arr = s.alloc(8)
+        etp = s.alloc(0x80)
+        tname = s.alloc(0x40)
+        s.b[tname:tname + 12] = b"embedded_dif"
+        u64(s.b, d + 0x30, sp(arr)); u16(s.b, d + 0x38, 1); u64(s.b, arr, sp(etp))
+        u64(s.b, etp + 0x30, sp(tname))
+        dxgi, w, h, mips, _ = embedded
+        u16(s.b, etp + 0x38, w); u16(s.b, etp + 0x3a, h)
+        s.b[etp + 0x3f] = dxgi
+        s.b[etp + 0x40] = 1
+        s.b[etp + 0x42] = mips
+        u64(s.b, sg + 8, sp(d))
+    shader_ptrs = []
+    for k, params in enumerate(shaders):
+        sh = s.alloc(0x40)
+        pars = s.alloc(8 + 8 * len(params))
+        slots = s.alloc(8 * len(params))
+        u32(s.b, sh, 0x2e4f1a6c + k); s.b[sh + 4:sh + 8] = b"atem"
+        u64(s.b, sh + 0x10, sp(slots)); u64(s.b, sh + 0x20, sp(pars))
+        s.b[pars + 1] = len(params)
+        for j, (param, tex) in enumerate(params):
+            u32(s.b, pars + 8 + 8 * j, param); u32(s.b, pars + 12 + 8 * j, 4 * j)
+            if tex[0] == "stream":
+                tp = s.alloc(0x40)
+                ref = s.alloc(0x20)
+                u64(s.b, tp + 0x10, 0x980); u64(s.b, tp + 0x30, sp(ref))
+                u64(s.b, ref + 8, tex[1]); u32(s.b, ref + 0x10, 6)
+            else:
+                tp = etp
+            u64(s.b, slots + 8 * j, sp(tp))
+        shader_ptrs.append(sh)
+    array_at = s.alloc(8 * len(shader_ptrs))
+    for k, sh in enumerate(shader_ptrs):
+        u64(s.b, array_at + 8 * k, sp(sh))
+    u64(s.b, sg + 0x10, sp(array_at)); u16(s.b, sg + 0x18, len(shader_ptrs))
+
+    drawables = []
+    for part in parts:
+        geos = []
+        for vb, ib, _ in part:
+            vbs, ibs, holder, geo = s.alloc(0x20), s.alloc(0x20), s.alloc(0x10), s.alloc(0x50)
+            for st, data, kind in ((vbs, vb, 8), (ibs, ib, 9)):
+                u32(s.b, st + 8, len(data) // 4); u16(s.b, st + 0x0c, 4); u16(s.b, st + 0x0e, kind)
+                u64(s.b, st + 0x18, gp(gput(gfx, data)))
+            u64(s.b, holder, sp(ibs)); u64(s.b, geo + 8, sp(vbs)); u64(s.b, geo + 0x40, sp(holder))
+            geos.append(geo)
+        g_arr, si_arr, model, models, coll, dr = (s.alloc(8 * len(geos)), s.alloc(2 * len(geos)), s.alloc(0x30),
+                                                  s.alloc(8), s.alloc(0x10), s.alloc(0x70))
+        for k, (geo, (_, _, si)) in enumerate(zip(geos, part)):
+            u64(s.b, g_arr + 8 * k, sp(geo)); u16(s.b, si_arr + 2 * k, si)
+        u64(s.b, model + 8, sp(g_arr)); u16(s.b, model + 0x10, len(geos)); u16(s.b, model + 0x12, len(geos))
+        u64(s.b, model + 0x20, sp(si_arr))
+        u64(s.b, models, sp(model)); u64(s.b, coll, sp(models)); u16(s.b, coll + 8, 1)
+        u64(s.b, dr + 0x10, sp(sg)); u64(s.b, dr + 0x50, sp(coll))
+        drawables.append(dr)
+    if hashes:
+        n = len(drawables)
+        ha, it = s.alloc(4 * n), s.alloc(8 * n)
+        for k, (h, dr) in enumerate(zip(hashes, drawables)):
+            u32(s.b, ha + 4 * k, h); u64(s.b, it + 8 * k, sp(dr))
+        u64(s.b, 0x20, sp(ha)); u16(s.b, 0x28, n); u16(s.b, 0x2a, n)
+        u64(s.b, 0x30, sp(it)); u16(s.b, 0x38, n); u16(s.b, 0x3a, n)
+    if embedded:
+        u64(s.b, etp + 0x18, gp(gput(gfx, embedded[4], 256)))
+    tag = name.encode() + b".#dr"
+    at = s.alloc(0x100)
+    s.b[at + 8:at + 8 + len(tag)] = tag
+    return resource_streams(bytes(s.b), bytes(gfx))
+
+
+def entity_bytes(ents):
+    """Entities as the 0x90-byte records parse_placement reads: dicts with
+    archetype, pos, yaw, parent (index or -1), lod, child_lod, level."""
+    out = bytearray(len(ents) * 0x90)
+    for i, e in enumerate(ents):
+        b = i * 0x90
+        u64(out, b + 0x08, e["guid"])
+        struct.pack_into("<4f", out, b + 0x10, 0.0, 0.0, math.sin(e["yaw"] / 2), math.cos(e["yaw"] / 2))
+        struct.pack_into("<3fI", out, b + 0x38, *e["pos"], e["archetype"])
+        struct.pack_into("<ff", out, b + 0x54, 1.0, 1.0)
+        u32(out, b + 0x5c, 0xffff0000 | e["parent"] if e["parent"] >= 0 else 0xffffffff)
+        struct.pack_into("<ff", out, b + 0x60, e["lod"], e.get("child_lod", 0.0))
+        out[b + 0x7e] = e["level"]
+    return bytes(out)
+
+
+def block_page(ents, name, parents=(), rooms=0):
+    """A map block: its entities, its name and parent blocks, and for an interior its rooms."""
+    fields = [(0xce501483, entity_bytes(ents))]
+    blk = bytearray(0x40)
+    u64(blk, 0x10, joaat(name)); u32(blk, 0x18, len(parents))
+    fields.append((0xd3593fa6, bytes(blk)))
+    if parents:
+        fields.append((0x0000004f, b"".join(struct.pack("<Q", joaat(p)) for p in parents)))
+    if rooms:
+        r = bytearray(rooms * 0x70)
+        for k in range(rooms):
+            u32(r, k * 0x70, joaat("%s_room%d" % (name, k)))
+        fields.append((0x0b1811f1, bytes(r)))
+        fields.append((0x00000033, bytes(rooms * 0x40)))
+    return resource_streams(field_page(fields))
+
+
+def archetype_page(archs):
+    recs = bytearray(len(archs) * 0xb8)
+    for k, a in enumerate(archs):
+        f32(recs, k * 0xb8 + 0x38, a["lod"])
+        f32(recs, k * 0xb8 + 0x64, a["radius"])
+        u32(recs, k * 0xb8 + 0x74, joaat(a["name"]))
+    return resource_streams(field_page([(0x82d6fc83, bytes(recs))]))
+
+
+def ground(x, y):
+    return 40 + 30 * math.sin(x / 700) + 20 * math.cos(y / 520) + 8 * math.sin((x + y) / 190)
+
+
+def world_game(game, seed=7):
+    """The world benchmark's game: see the comment above."""
+    rng = random.Random(seed)
+    os.makedirs(game, exist_ok=True)
+    pool = Pool(rng, 16 << 20)
+
+    def zipf(n, a=0.8):
+        return list(__import__("itertools").accumulate(1 / (i + 1) ** a for i in range(n)))
+
+    def side(weights):
+        return rng.choices([256, 512, 1024, 2048], weights)[0]
+
+    def full_mips(w, h):
+        return max(w, h).bit_length()
+
+    def tex_specs(n, formats, fweights, sweights):
+        out = []
+        for _ in range(n):
+            w = side(sweights)
+            h = w if rng.random() < 0.8 else w // 2
+            out.append((rng.getrandbits(64), rng.choices(formats, fweights)[0], w, h, full_mips(w, h)))
+        return out
+
+    diffuse = tex_specs(400, [71, 77, 98], [45, 20, 35], [30, 40, 22, 8])
+    normal = tex_specs(200, [83], [1], [40, 45, 15, 0])
+    atlas = tex_specs(120, [71, 98], [60, 40], [0, 35, 45, 20])
+    diffuse_w, normal_w, atlas_w = zipf(len(diffuse)), zipf(len(normal)), zipf(len(atlas), 0.5)
+
+    embedded = []
+    for _ in range(60):
+        dxgi = rng.choice([71, 77, 98])
+        w = rng.choice([128, 256, 256, 512])
+        mips = full_mips(w, w)
+        bd, bpe = FORMATS[dxgi]
+        embedded.append((dxgi, w, w, mips, pool.take(layout_total("S4K", w // bd, w // bd, mips, bpe))))
+
+    templates = {}
+    for cls, ((lo, hi), _, _) in CLASSES.items():
+        templates[cls] = [mesh_template(int(math.exp(rng.uniform(math.log(lo), math.log(hi))))) for _ in range(10)]
+
+    def archetype(name, cls):
+        _, (r0, r1), (l0, l1) = CLASSES[cls]
+        lod_class = cls not in ("small", "mid", "large")
+        a = {"name": name, "cls": cls, "radius": rng.uniform(r0, r1), "lod": rng.uniform(l0, l1),
+             "mesh": rng.choice(templates[cls])}
+        a["height"] = a["radius"] * (0.15 if lod_class else rng.uniform(0.6, 1.6))
+        if lod_class:
+            a["shaders"] = [[(DIFFUSE, ("stream", rng.choices(atlas, cum_weights=atlas_w)[0][0]))]]
+            a["embedded"] = None
+        else:
+            a["embedded"] = rng.choice(embedded) if rng.random() < 0.2 else None
+            dif = ("embedded",) if a["embedded"] else ("stream", rng.choices(diffuse, cum_weights=diffuse_w)[0][0])
+            first = [(DIFFUSE, dif)]
+            if rng.random() < 0.6:
+                first.append((BUMP, ("stream", rng.choices(normal, cum_weights=normal_w)[0][0])))
+            a["shaders"] = [first]
+            if len(a["mesh"]) > 1 or rng.random() < 0.3:
+                a["shaders"].append([(DIFFUSE, ("stream", rng.choices(diffuse, cum_weights=diffuse_w)[0][0]))])
+        return a
+
+    def parts_of(a):
+        n = len(a["shaders"])
+        return [(scaled(vb, a["radius"], a["height"]), ib, k % n) for k, (vb, ib) in enumerate(a["mesh"])]
+
+    def write_drawables(ar, archs, dict_share=0.0):
+        """Each archetype as a drawable; a share of them in dictionaries of 4 to 8."""
+        k = 0
+        while k < len(archs):
+            if rng.random() < dict_share:
+                group = archs[k:k + rng.randint(4, 8)]
+                first = group[0]
+                parts = [[(scaled(vb, a["radius"], a["height"]), ib, 0) for vb, ib in a["mesh"]] for a in group]
+                ar.add(world_drawable(first["name"] + "_dict", parts, first["shaders"][:1], first["embedded"],
+                                      [joaat(a["name"]) for a in group]))
+                k += len(group)
+            else:
+                a = archs[k]
+                ar.add(world_drawable(a["name"], [parts_of(a)], a["shaders"], a["embedded"]))
+                k += 1
+
+    words = ["bench", "crate", "barrel", "lamp", "fence", "rock", "bush", "sign", "pipe", "bin", "box", "rail", "pole",
+             "cone", "tyre", "planter", "kiosk", "awning", "hydrant", "meter", "chair", "table", "skip", "pallet"]
+    props = []
+    for i in range(800):
+        props.append(archetype("%s%s_%s_%03d" % (rng.choice(["prop_", "prop_", "v_", "p_"]), rng.choice(words),
+                                                 rng.choice(words), i), "small" if rng.random() < 0.7 else "mid"))
+    prop_w = zipf(len(props))
+    base = os.path.join(game, "x64", "levels", "gta")
+    for k in range(4):
+        os.makedirs(os.path.join(base, "props"), exist_ok=True)
+        ar = Archive(os.path.join(base, "props", "props_%d.rpf" % k), rng, toc_end=0x1000)
+        mine = props[k * 200:(k + 1) * 200]
+        write_drawables(ar, mine, 0.1)
+        ar.add(archetype_page(mine))
+        ar.close()
+
+    def ent(a, pos, level, parent=-1, child_lod=0.0):
+        return {"archetype": joaat(a["name"]), "pos": pos, "yaw": rng.uniform(0, 2 * math.pi), "parent": parent,
+                "lod": a["lod"], "child_lod": child_lod, "level": level, "guid": rng.getrandbits(64)}
+
+    def centre(x, y):
+        return (x, y, ground(x, y))
+
+    slod1_names = {}
+    per_side = int(REGION / HD_CELL)
+    quads = 2
+    hd_per_quad = per_side // quads
+    slod_archs = []
+    slod2_ents = []
+    for ri, code in enumerate(REGION_CODES):
+        rx0 = -WORLD_SIZE / 2 + (ri % 4) * REGION
+        ry0 = -WORLD_SIZE / 2 + (ri // 4) * REGION
+        name = "%s_%02d" % (code, ri)
+        kinds = ["build", "detail", "props", "roads", "struct", "ground"]
+        own = [archetype("%s_%s_%02d" % (name, rng.choice(kinds), i),
+                         rng.choices(["small", "mid", "large"], [25, 40, 35])[0]) for i in range(90)]
+        own_w = zipf(len(own), 0.6)
+        lods, ymaps = [], []
+        slod1 = [archetype("slod1_%s_%d" % (name, q), "slod1") for q in range(quads * quads)]
+        slod_archs += slod1
+        slod1_block = "%s_slod1" % name
+        slod1_ents = []
+        for qx in range(quads):
+            for qy in range(quads):
+                q = qx * quads + qy
+                lod_block = "%s_lod_%d" % (name, q)
+                lod_ents = []
+                qcx = rx0 + (qx + 0.5) * REGION / quads
+                qcy = ry0 + (qy + 0.5) * REGION / quads
+                slod1_ents.append(ent(slod1[q], centre(qcx, qcy), LEVEL["slod1"], ri, 1600.0))
+                for hx in range(hd_per_quad):
+                    for hy in range(hd_per_quad):
+                        x0 = rx0 + (qx * hd_per_quad + hx) * HD_CELL
+                        y0 = ry0 + (qy * hd_per_quad + hy) * HD_CELL
+                        la = archetype("%s_lod_%03d" % (name, len(lods)), "lod")
+                        lods.append(la)
+                        parent = len(lod_ents)
+                        lod_ents.append(ent(la, centre(x0 + HD_CELL / 2, y0 + HD_CELL / 2), LEVEL["lod"], q, 300.0))
+                        hd = []
+                        for _ in range(max(4, int(rng.gauss(18, 8)))):
+                            a = rng.choices(own, cum_weights=own_w)[0] if rng.random() < 0.55 else \
+                                rng.choices(props, cum_weights=prop_w)[0]
+                            x, y = x0 + rng.uniform(0, HD_CELL), y0 + rng.uniform(0, HD_CELL)
+                            linked = a["cls"] != "small" or rng.random() < 0.3
+                            hd.append(ent(a, (x, y, ground(x, y)), LEVEL["hd"] if linked else LEVEL["orphan"],
+                                          parent if linked else -1))
+                        ymaps.append(block_page(hd, "%s_hd_%d_%d_%d" % (name, q, hx, hy), [lod_block]))
+                ymaps.append(block_page(lod_ents, lod_block, [slod1_block]))
+        ymaps.append(block_page(slod1_ents, slod1_block, ["slod2_map"]))
+        slod2 = archetype("slod2_%s" % name, "slod2")
+        slod_archs.append(slod2)
+        slod2_ents.append(ent(slod2, centre(rx0 + REGION / 2, ry0 + REGION / 2), LEVEL["slod2"],
+                              (ri % 4) // 2 + 2 * ((ri // 4) // 2), 3200.0))
+        ar = Archive(os.path.join(base, "%s.rpf" % name), rng, toc_end=0x1000)
+        write_drawables(ar, own)
+        write_drawables(ar, lods)
+        for y in ymaps:
+            ar.add(y)
+        ar.add(archetype_page(own + lods))
+        ar.close()
+
+    slod3_ents = []
+    for q in range(4):
+        a = archetype("slod3_map_%d" % q, "slod3")
+        slod_archs.append(a)
+        x = -WORLD_SIZE / 4 + (q % 2) * WORLD_SIZE / 2
+        y = -WORLD_SIZE / 4 + (q // 2) * WORLD_SIZE / 2
+        slod3_ents.append(ent(a, centre(x, y), LEVEL["slod3"], -1, 6000.0))
+    ar = Archive(os.path.join(base, "lods.rpf"), rng, toc_end=0x1000)
+    write_drawables(ar, slod_archs)
+    ar.add(block_page(slod2_ents, "slod2_map", ["slod3_map"]))
+    ar.add(block_page(slod3_ents, "slod3_map"))
+    ar.add(archetype_page(slod_archs))
+    ar.close()
+
+    ar = Archive(os.path.join(base, "interiors.rpf"), rng, toc_end=0x1000)
+    inner = [archetype("int_%s_%02d" % (rng.choice(words), i), "small") for i in range(40)]
+    write_drawables(ar, inner)
+    for i in range(24):
+        cx, cy = rng.uniform(-2800, 2800), rng.uniform(-2800, 2800)
+        ents = []
+        for _ in range(rng.randint(40, 150)):
+            a = rng.choice(inner) if rng.random() < 0.5 else rng.choices(props, cum_weights=prop_w)[0]
+            x, y = cx + rng.uniform(-20, 20), cy + rng.uniform(-20, 20)
+            ents.append(ent(a, (x, y, ground(cx, cy) + rng.uniform(0, 9)), LEVEL["orphan"]))
+        ar.add(block_page(ents, "int_%s_%02d_milo" % (rng.choice(words), i), rooms=rng.randint(3, 8)))
+    ar.add(archetype_page(inner))
+    ar.close()
+
+    tdir = os.path.join(game, "textures")
+    os.makedirs(tdir, exist_ok=True)
+    stores = [("diffuse_%d" % k, diffuse[k::5]) for k in range(5)] + [("normal", normal), ("lod_atlas", atlas)]
+    for name, specs in stores:
+        open(os.path.join(tdir, name + ".ttpf"), "wb").write(
+            ttpf_store(rng, 0, pixels=pool.take, level=1, codecs=[0x00, 0x01, 0x01], specs=specs))
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "small" and len(sys.argv) == 4:
@@ -1006,5 +1457,7 @@ if __name__ == "__main__":
         random_game(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) == 5 else 1)
     elif mode == "bench" and len(sys.argv) == 4:
         bench_game(sys.argv[2], float(sys.argv[3]))
+    elif mode == "world" and len(sys.argv) in (3, 4):
+        world_game(sys.argv[2], int(sys.argv[3]) if len(sys.argv) == 4 else 7)
     else:
         sys.exit(__doc__)

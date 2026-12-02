@@ -30,20 +30,28 @@ struct MapEntity {
     level: LodLevel = LodLevel.Unknown,
 }
 
-fn has_lod_level(e: MapEntity) -> bool { e.level != LodLevel.Unknown }
+fn has_lod_level<E>(e: E) -> bool { e.level != LodLevel.Unknown }
 
-fn is_lod(e: MapEntity) -> bool {
+fn is_lod<E>(e: E) -> bool {
     match e.level { Lod, Slod1, Slod2, Slod3, Slod4 => true, _ => false }
 }
 
 // The parent's entity index when the link's high half is 0xffff and its
 // low half is not.
-fn lod_parent_index(e: MapEntity) -> i32 {
+fn lod_parent_index<E>(e: E) -> i32 {
     let p = e.parent as! u32;
     return if (p & 0xffff) != 0xffff && p >> 16 == 0xffff { (p & 0xffff) as i32 } else { -1 };
 }
 
-fn depth(e: MapEntity) -> i32 {
+// Whether every entity is marked HD (or orphan HD): such a block gives a
+// LOD chunk nothing, since its tier comes from the marked level. An
+// unmarked entity may still be a LOD parent by its name or distances.
+fn hd_only<E>(entities: const E[:]) -> bool {
+    for e in entities { if !has_lod_level(e) || is_lod(e) { return false; } }
+    return true;
+}
+
+fn depth<E>(e: E) -> i32 {
     match e.level { Lod => 1, Slod1 => 2, Slod2 => 3, Slod3 => 4, Slod4 => 5, _ => 0 }
 }
 
@@ -204,9 +212,10 @@ fn parse_placement(r: carve::Res, mp: MapPlacement&) -> bool {
 }
 
 // The nearest entity, among the parent blocks' entities at the child's
-// parent index, that is a LOD deeper than the child. An empty block stands
+// parent index, that is a LOD deeper than the child. (Generic so a compact
+// entity with position, parent and level works as a MapEntity does.) An empty block stands
 // for one that did not load. Gives (block, entity) and true when found.
-fn resolve_lod_parent(child: MapEntity, blocks: const MapEntity[:][:]) -> i32, i32, bool {
+fn resolve_lod_parent<E>(child: E, blocks: const E[:][:]) -> i32, i32, bool {
     let index = lod_parent_index(child);
     if index < 0 { return 0, 0, false; }
     var best_block: i32 = -1;

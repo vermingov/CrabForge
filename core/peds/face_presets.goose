@@ -179,9 +179,10 @@ fn link_donors(f: FacePresets&, ix: index::Index&) {
     for e in ix.entries {
         if e.tag != "dr" { continue; }
         let n = index::name(ix, e);
-        if !seen.insert(n, true) { continue; }
+        // Only linked heads are kept, so only they need the duplicate test.
+        if !f.by_drawable.contains(hashing::joaat(n)) { continue; }
         let b, eth, ok = head_key(n);
-        if ok && f.by_drawable.contains(hashing::joaat(n)) { linked.push(n); }
+        if ok && seen.insert(n, true) { linked.push(n); }
     }
     stable_sort(linked) { a, b =>
         let ha = starts_with(a, "head_");

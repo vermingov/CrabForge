@@ -6,6 +6,7 @@
 import std;
 import vec;
 import math;
+import dictionary;
 import gfx;
 import ui;
 import gui.theme;
@@ -118,15 +119,7 @@ fn refresh_if_needed() {
 fn request_faces() {
     if faces_requested == game::generation { return; }
     faces_requested = game::generation;
-    let ix .= game::ix;
-    var archives: i64[>..] = [];
-    for e in ix.entries {
-        if is_face_resource(e) && !contains(archives, e.archive) { archives.push(e.archive); }
-    }
-    var rows: i64[>..] = [];
-    for a in archives {
-        for e, i in ix.entries { if e.archive == a && is_face_resource(e) { rows.push(i); } }
-    }
+    let rows = face_rows(game::ix);
     var j = render::resource_job(render::JOB_FACES, rows);
     j.generation = generation;
     render::send_job(j);
@@ -134,6 +127,24 @@ fn request_faces() {
 
 fn is_face_resource(e: index::Entry) -> bool {
     e.tag.len == 0 && e.sub == peds::FACE_RESOURCE_SUB && e.kind == carve::Kind.Resource
+}
+
+struct FaceRow { group: i64, row: i64 }
+
+// The face preset rows archive by archive, archives in the order they first
+// hold one, rows in index order within each.
+fn face_rows(ix: index::Index&) -> i64[>..] {
+    var group_of = dictionary<i32, i64> {};
+    var found: FaceRow[>..] = [];
+    for e, i in ix.entries {
+        if !is_face_resource(e) { continue; }
+        let next = group_of.count;
+        found.push(FaceRow { group: group_of.get_or_insert(e.archive, next), row: i });
+    }
+    stable_sort(found) { a, b => a.group < b.group };
+    var rows: i64[>..] = [];
+    for f in found { rows.push(f.row); }
+    return rows;
 }
 
 fn take_faces() {

@@ -19,6 +19,7 @@ import mat;
 import math;
 import dictionary;
 import core.fsutil;
+import core.platform;
 import core.carve.carver;
 import core.carve.resource;
 import core.hashing.joaat;
@@ -46,8 +47,32 @@ let JOB_PED = 3;
 let JOB_EXPORT = 4;
 let JOB_TEXTURE = 5;
 
-let PLACEMENT_CACHE = 1024;
-let WORKERS = 2;
+// Parsed block entities a worker keeps (WorldViewModel's placement cache,
+// counted in entities rather than blocks, which vary 1 to thousands).
+let PLACEMENT_ENTITIES = 1 << 18;
+// What the model caches of all workers may hold together (each worker's
+// MeshSet keeps models between chunk builds): a share of the machine's
+// memory, within MODEL_CACHE_MIN..MODEL_CACHE_MAX.
+let MODEL_CACHE_SHARE = 40;
+let MODEL_CACHE_MIN: i64 = 256 << 20;
+let MODEL_CACHE_MAX: i64 = 768 << 20;
+// A build whose scene took more than this gives its pages back at once,
+// so a worker does not keep its largest chunk's high-water mark (paging
+// it in again costs more than reusing it, so small builds keep theirs).
+let TRIM_ABOVE: i64 = 48 << 20;
+// A worker with no job for this long gives its scratch memory back, and
+// after IDLE_DROP such waits its cached models too.
+let IDLE_MS = 1000;
+let IDLE_DROP = 30;
+
+// Workers for the 3D pages. Each keeps its own catalog, model cache and
+// scratch (hundreds of MB while building), and the main thread uploads
+// what they build, so more than four only cost memory.
+fn worker_count() -> i64 { clamp(hardware_threads() / 2 - 1, 2, 4) }
+
+fn model_cache_bytes() -> i64 {
+    clamp(platform::physical_memory() / MODEL_CACHE_SHARE, MODEL_CACHE_MIN, MODEL_CACHE_MAX) / worker_count()
+}
 
 // A resource in an archive: the archive's path relative to the game root
 // (text[path_at..][..path_len]), its streams (streams[first_stream..]
@@ -63,6 +88,8 @@ struct ResRef {
     first_stream: i64,
     stream_count: i64,
     slot: i64,
+    first_anchor: i64 = -1,     // JOB_PARSE: the block's entity anchors, Job.anchors[first_anchor..][..anchor_count]
+    anchor_count: i64 = 0,
 }
 
 struct Job {
@@ -82,12 +109,14 @@ struct Job {
     face: peds::FaceTextures,
     has_face: bool,
     width: u32,                 // JOB_TEXTURE: the texture's width when uploaded (its TexKey)
+    native: u32,                // JOB_TEXTURE: native_bit()s of the formats the GPU takes compressed
     refs: ResRef[],             // map blocks, face preset resources, ped pieces
     text: u8[],                 // ResRef text, or the resolved sources' text
     streams: carve::ZStream[],  // ResRef streams, or the resolved sources' streams
     entities: world::MapEntity[],
     sources: world::SceneSource[],
     radii: f32[],               // per source: the archetype's known radius, or -1
+    anchors: float2[],          // JOB_PARSE: entity anchors (gui/render/lod_links), runs named by the refs
 }
 
 let NO_REFS: ResRef[0] = [];
@@ -96,13 +125,16 @@ let NO_STREAMS: carve::ZStream[0] = [];
 let NO_ENTITIES: world::MapEntity[0] = [];
 let NO_SOURCES: world::SceneSource[0] = [];
 let NO_RADII: f32[0] = [];
+let NO_ANCHORS: float2[0] = [];
 
 fn job_of(kind: i64, refs: const ResRef[:], text: const u8[:], streams: const carve::ZStream[:],
-          entities: const world::MapEntity[:], sources: const world::SceneSource[:], radii: const f32[:]) -> Job {
+          entities: const world::MapEntity[:], sources: const world::SceneSource[:], radii: const f32[:],
+          anchors: const float2[:] = NO_ANCHORS) -> Job {
     var j = Job { kind: kind, generation: 0, index_generation: game::generation, root: "", key: 0, tier: 0, cell_x: 0,
                   cell_y: 0, cell_size: 0.0, interior: false, path: "", name: "", head: "",
-                  face: peds::FaceTextures { albedo: 0, normal: 0 }, has_face: false, width: 0,
-                  refs: refs, text: text, streams: streams, entities: entities, sources: sources, radii: radii };
+                  face: peds::FaceTextures { albedo: 0, normal: 0 }, has_face: false, width: 0, native: 0,
+                  refs: refs, text: text, streams: streams, entities: entities, sources: sources, radii: radii,
+                  anchors: anchors };
     j.root.append(game::root[..min(game::root.len, j.root.cap)]);
     return j;
 }
@@ -135,6 +167,23 @@ fn resource_job(kind: i64, rows: const i64[:]) -> Job {
     return job_of(kind, refs, text, streams, NO_ENTITIES, NO_SOURCES, NO_RADII);
 }
 
+// A parse job over these rows binning by anchor: row k's anchors start at
+// anchors[firsts[k]] (-1: none, bin by position).
+fn anchored_parse_job(rows: const i64[:], firsts: const i64[:], anchors: const float2[:], counts: const i64[:]) -> Job {
+    var refs: ResRef[>..] = [];
+    var text: u8[>..] = [];
+    var streams: carve::ZStream[>..] = [];
+    for row, k in rows {
+        let before = refs.len;
+        add_ref(refs, text, streams, row, 0);
+        if refs.len > before && firsts[k] >= 0 {
+            refs[before].first_anchor = firsts[k];
+            refs[before].anchor_count = counts[k];
+        }
+    }
+    return job_of(JOB_PARSE, refs, text, streams, NO_ENTITIES, NO_SOURCES, NO_RADII, anchors);
+}
+
 // A job building `entities` from their resolved sources; `radii` per source.
 fn build_job(entities: const world::MapEntity[:], src: world::SceneSources&, radii: const f32[:]) -> Job {
     job_of(JOB_BUILD, NO_REFS, src.text, src.streams, entities, src.rows, radii)
@@ -152,7 +201,8 @@ fn ped_job(kind: i64, lib: peds::PedLibrary&, c: peds::PedCharacter) -> Job {
     return j;
 }
 
-struct ParsedMsg { generation: i64, key: i64, skipped: i64, entities: world::MapEntity[] }
+// hd_rows: the job's blocks that hold only HD entities (Span.hd_only).
+struct ParsedMsg { generation: i64, key: i64, skipped: i64, entities: world::MapEntity[], hd_rows: i64[] }
 
 // A model's bounding radius the build measured, for later classification.
 struct Learned { hash: u32, radius: f32 }
@@ -183,7 +233,9 @@ struct PedDone {
     error: u8[..256],
 }
 
-struct Span { first: i64, count: i64 }
+// A block's entities in the placement cache; hd_only when every one is
+// marked HD, so no LOD chunk can take any.
+struct Span { first: i64, count: i64, hd_only: bool }
 
 fn text_into<B>(out: B&, s: const u8[:]) { out.append(s[..min(s.len, out.cap - out.len)]); }
 
@@ -192,7 +244,7 @@ var workers_started = false;
 fn start_workers() {
     if workers_started { return; }
     workers_started = true;
-    for i in WORKERS { thread_spawn(job_worker); }
+    for i in worker_count() { thread_spawn(job_worker); }
 }
 
 fn send_job(j: const Job&) {
@@ -201,7 +253,7 @@ fn send_job(j: const Job&) {
 }
 
 thread_fn job_worker() {
-    var catalog = model::TextureCatalog {};
+    var catalog = model::TextureCatalog { keep_blocks: true };
     var catalog_root: u8[>..] = [];
     var catalog_generation: i64 = -1;
     var cache_generation: i64 = -1;
@@ -210,6 +262,8 @@ thread_fn job_worker() {
     var spans = dictionary<i64, Span> {};
     var sc = world::Scene {};
     var set = model::MeshSet {};
+    var models = world::ModelCache {};
+    let cache_budget = model_cache_bytes();
     var src = world::SceneSources {};
     var ped = model::MeshSet {};
     var ped_name: u8[>..] = [];
@@ -220,6 +274,7 @@ thread_fn job_worker() {
     var gfx: u8[>..] = [];
     var path: u8[>..] = [];
     var picked: world::MapEntity[>..] = [];
+    var hd_rows: i64[>..] = [];
     var links: peds::FaceLink[>..] = [];
 
     fn ensure_catalog(j: const Job&) {
@@ -229,6 +284,7 @@ thread_fn job_worker() {
         model::build_catalog(catalog, catalog_root);
         catalog_generation = j.index_generation;
         ped_name.clear();
+        world::clear_model_cache(models, set);
     }
 
     fn ref_text(j: const Job&, at: i64, len: i64) -> const u8[:] {
@@ -254,31 +310,40 @@ thread_fn job_worker() {
         }
         let have = spans.get(r.row);
         if have { return have, true; }
-        if spans.count >= PLACEMENT_CACHE {
+        if cached.len >= PLACEMENT_ENTITIES {
             spans.clear();
             cached.clear();
         }
         world::clear_placement(mp);
         let ok = load(j, r, false) && world::parse_placement(carve::Res { sys: sys, gfx: gfx }, mp);
         let first = cached.len;
-        if ok { cached.append(mp.entities); }
-        let s = Span { first: first, count: cached.len - first };
+        var hd_only = ok;
+        if ok {
+            cached.append(mp.entities);
+            hd_only = world::hd_only(mp.entities);
+        }
+        let s = Span { first: first, count: cached.len - first, hd_only: hd_only };
         spans.insert(r.row, s);
         return s, ok;
     }
 
     fn parse(j: const Job&) {
         picked.clear();
+        hd_rows.clear();
         var skipped = 0;
         for r in j.refs {
             let s, ok = placement(j, r);
             if !ok { skipped++; }
-            for e in cached[s.first..s.first + s.count] {
-                if j.cell_size > 0.0 && (world::cell_coord(e.position.x / j.cell_size) != j.cell_x || world::cell_coord(e.position.y / j.cell_size) != j.cell_y) { continue; }
+            if s.hd_only { hd_rows.push(r.row); }
+            // Anchored blocks bin by their LOD family's anchor (core/world/lod_anchor).
+            let anchored = r.first_anchor >= 0 && r.anchor_count == s.count && r.first_anchor + s.count <= j.anchors.len;
+            for e, i in cached[s.first..s.first + s.count] {
+                let at = if anchored { j.anchors[r.first_anchor + i] } else { float2 { e.position.x, e.position.y } };
+                if j.cell_size > 0.0 && (world::cell_coord(at.x / j.cell_size) != j.cell_x || world::cell_coord(at.y / j.cell_size) != j.cell_y) { continue; }
                 picked.push(e);
             }
         }
-        let m = ParsedMsg { generation: j.generation, key: j.key, skipped: skipped, entities: copy(picked) };
+        let m = ParsedMsg { generation: j.generation, key: j.key, skipped: skipped, entities: copy(picked), hd_rows: copy(hd_rows) };
         qput(m);
     }
 
@@ -305,17 +370,24 @@ thread_fn job_worker() {
             if place { qput(WorldProgress { generation: j.generation, done: done_models, total: total }); }
         }
         catalog.max_dimension = if j.interior { 256 } else { 128 };
-        world::build_scene_from(sc, set, j.entities, src, catalog, j.cell_size, keep, progress);
-        var d = MeshData {};
-        if sc.instances.len > 0 { add_scene(d, sc); }
-        if sc.instances.len > 0 || place {
-            let m = message(d, VIEW_WORLD, j.key, level_of(j.tier), j.generation, place);
-            qput(m);
+        if models.max_dimension != catalog.max_dimension || world::set_bytes(set) > cache_budget {
+            world::clear_model_cache(models, set);
+            models.max_dimension = catalog.max_dimension;
         }
-        let done = WorldDone { generation: j.generation, key: j.key, place: place, ok: true, bytes: geometry_bytes(d),
+        world::build_scene_from(sc, set, j.entities, src, catalog, j.cell_size, models, keep, progress);
+        var d = MeshData {};
+        var bytes: i64 = 0;
+        if sc.instances.len > 0 || place {
+            bytes = send_scene(d, sc, VIEW_WORLD, j.key, level_of(j.tier), j.generation, place) { m => qput(m); };
+        }
+        let done = WorldDone { generation: j.generation, key: j.key, place: place, ok: true, bytes: bytes,
                                instances: sc.instances.len, models: sc.models.len, missing: sc.missing_models,
                                learned: copy(learned) };
         qput(done);
+        if sc.vertices.len * 4 + sc.indices.len * 4 + sc.pixels.len > TRIM_ABOVE {
+            world::clear_scene(sc);
+            trim_memory();
+        }
     }
 
     // FacePresets.Load's reading half: every link of every resource, in order.
@@ -389,18 +461,42 @@ thread_fn job_worker() {
         qput(done);
     }
 
+    // The texture's own block mips where the GPU takes its format, else RGBA8.
     fn texture(j: const Job&) {
         ensure_catalog(j);
-        var d = ttpf::DecodedTexture { .. };
-        catalog.max_dimension = j.tier as u32;
-        let ok = model::catalog_decode(catalog, j.key as! u64, d);
-        let m = TexMsg { key: j.key as! u64, width: j.width, size: j.tier as u32, w: d.width, h: d.height, ok: ok,
-                         rgba: copy(d.rgba) };
+        var chain = ttpf::MipChain { .. };
+        let ok = model::catalog_mips(catalog, j.key as! u64, j.tier as u32, chain) { f => (native_bit(f) & j.native) != 0 };
+        let m = TexMsg { key: j.key as! u64, width: j.width, size: j.tier as u32, w: chain.width, h: chain.height, ok: ok,
+                         format: chain.format, levels: ttpf::level_count(chain), data: copy(chain.data) };
         qput(m);
     }
 
+    // Clears the scratch every job type refills, and with `models` the
+    // model cache, then returns the freed pages to the system.
+    fn release_memory(models_too: bool) {
+        world::clear_scene(sc);
+        src.rows.clear();
+        src.text.clear();
+        src.streams.clear();
+        ped_name.clear();
+        world::clear_set(ped);
+        sys.clear();
+        gfx.clear();
+        picked.clear();
+        links.clear();
+        if models_too { world::clear_model_cache(models, set); }
+        trim_memory();
+    }
+
+    var idle = 0;
     loop {
-        let j = qget<Job>();
+        let j, got = qget<Job>(IDLE_MS);
+        if !got {
+            idle++;
+            if idle == 1 || idle == IDLE_DROP { release_memory(idle == IDLE_DROP); }
+            continue;
+        }
+        idle = 0;
         match j.kind {
             JOB_PARSE => parse(j),
             JOB_BUILD => build(j),

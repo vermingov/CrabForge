@@ -96,6 +96,39 @@ fn test_layout_s4k_swizzle() {
     check::that(!ok, "no swizzle equation for 3-byte elements");
 }
 
+// untile_slice against addr(), element by element, on every mip (tails
+// included), a slice past the first, both swizzles and every element size.
+fn test_untile_matches_addr() {
+    let sizes: u32[5] = [1, 2, 4, 8, 16];
+    for sw in [ttpf::Swizzle.S4K, ttpf::Swizzle.D64K] {
+        for bpe in sizes {
+            var l = layout_of(sw, 200, 72, 8, bpe);
+            ttpf::with_slices(l, 2);
+            var src: u8[>..] = [];
+            for i in l.total as i64 - 7 { src.push((i * 131 + (i >> 9)) as! u8); }
+            var ok = true;
+            for m in l.mips.len {
+                for slice: u32 in 0..2 {
+                    var got: u8[>..] = [];
+                    ttpf::untile_slice(l, src, m, slice, got);
+                    let p = l.mips[m];
+                    for py: u32 in 0..p.height {
+                        for px: u32 in 0..p.width {
+                            let a = ttpf::addr(l, m, slice, px, py) as i64;
+                            let d = ((py as i64) * p.width + px) * bpe;
+                            for k in bpe as i64 {
+                                let want: u8 = if a + bpe <= src.len { src[a + k] } else { 0 };
+                                if got[d + k] != want { ok = false; }
+                            }
+                        }
+                    }
+                }
+            }
+            check::that(ok, str("untile matches addr, swizzle ", if sw == ttpf::Swizzle.S4K { "S4K" } else { "D64K" }, " bpe ", bpe));
+        }
+    }
+}
+
 // TextureFormatTests.cs
 fn test_formats() {
     fn maps(dxgi: u32, want: ttpf::TtpfFormat, bpe: u32) {
@@ -383,6 +416,25 @@ fn find_texture(s: const ttpf::TtpfStore&, hash: u64) -> i64 {
     return -1;
 }
 
+// Chunk table entries: 26-bit file offsets past 4 GiB (bcpack-rs), and the
+// old reading of bits 24-25 as flags in smaller stores.
+fn test_chunk_entries() {
+    let small: i64 = 200 << 20;
+    let big: i64 = 6 << 30;
+    let z = ttpf::chunk_entry(0x01000010, 2, small);
+    check::eq(z.file_offset, 0x1000, "small store: 24-bit chunk offset");
+    check::that(z.flags == 0x01 && z.virt_offset == 0x1000 + 2 * 0x4000, "small store: zlib flag 0x01 kept");
+    let far = ttpf::chunk_entry(0x23000010 | 0x40000000, 7 | 3 << 20, big);
+    check::eq(far.file_offset, (0x3000010 as u64) << 8, "big store: 26-bit chunk offset past 4 GiB");
+    check::that(far.file_offset > (1 as u64) << 32, "big store: the offset is past 4 GiB");
+    check::eq(far.flags & 0x3f, 0x20, "big store: offset bits are not flags, zlib is 0x20");
+    check::eq(far.virt_offset, 0x1000 + 7 * 0x4000 + 0x1000, "big store: sub-block virtual offset");
+    check::eq(far.tail_pad, 3, "big store: tail pad");
+    let packed = ttpf::chunk_entry(0x1d000020, 0, big);
+    check::that(packed.file_offset == (0x1000020 as u64) << 8 && (packed.flags & 0x3c) == 0x1c, "big store: BCPack BC7 past 4 GiB");
+    check::eq(ttpf::chunk_entry(0x00000010, 0, big).flags, 0, "big store: stored chunk stays stored");
+}
+
 fn test_store() {
     var s = ttpf::TtpfStore { .. };
     let err = ttpf::open(fixture("ttpf_store.bin"), s);
@@ -655,6 +707,7 @@ fn ::test_ttpf() {
     ttpf_test::test_layout_sizes();
     ttpf_test::test_layout_arrays_and_cubes();
     ttpf_test::test_layout_s4k_swizzle();
+    ttpf_test::test_untile_matches_addr();
     ttpf_test::test_formats();
     ttpf_test::test_half_and_linear();
     ttpf_test::test_bc1_to_bc5();
@@ -662,6 +715,7 @@ fn ::test_ttpf() {
     ttpf_test::test_bc6h();
     ttpf_test::test_bcpack();
     ttpf_test::test_bcpack_bc7();
+    ttpf_test::test_chunk_entries();
     ttpf_test::test_store();
     ttpf_test::test_deflate();
     ttpf_test::test_png();

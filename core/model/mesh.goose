@@ -9,13 +9,26 @@ import vec;
 import math;
 import dictionary;
 import core.bytes;
+import core.ttpf.format;
+import core.ttpf.decoder;
 import core.model.mesh_blob;
 namespace model;
 
 enum MaterialPass { Opaque, Alpha, Decal, Cutout }
 
 // A decoded texture: rgba bytes in MeshSet.pixels[first..first + bytes].
-struct Texture { width: u32, height: u32, mip: u32, key: u64, first: i64, bytes: i64 }
+// With chain_levels > 0 the texture's own mips in `format` (one the GPU
+// takes as it is) follow them, chain_of(s, t); level 0 is the same image.
+struct Texture {
+    width: u32,
+    height: u32,
+    mip: u32,
+    key: u64,
+    first: i64,
+    bytes: i64,
+    format: ttpf::TtpfFormat = ttpf::TtpfFormat.Rgba8,
+    chain_levels: i64 = 0,
+}
 
 // A tint palette: rgba texels in MeshSet.palette_rgba[first..first + 4 * width].
 struct TintPalette { width: i64, row_length: i64, rows: i64, first: i64 }
@@ -24,6 +37,7 @@ struct TexParam { param: u32, hash: u64 }
 
 struct Mesh {
     group: i64 = 0,
+    vertex_buffer: i64 = -1,            // the resource's buffer struct it came from, in find_buffers order
     first_vertex: i64 = 0,
     vertex_count: i64 = 0,
     first_index: i64 = 0,
@@ -89,6 +103,30 @@ fn hashes_of(s: const MeshSet&, m: const Mesh&) -> const u64[:] { s.hashes[m.has
 fn params_of(s: const MeshSet&, m: const Mesh&) -> const TexParam[:] { s.params[m.params_first..m.params_first + m.params_count] }
 fn rgba_of(s: const MeshSet&, t: Texture) -> const u8[:] { s.pixels[t.first..t.first + t.bytes] }
 
+fn chain_bytes(t: Texture) -> i64 {
+    var n = 0;
+    for k in t.chain_levels { n += ttpf::block_level_bytes(t.format, t.width, t.height, k); }
+    return n;
+}
+
+fn chain_of(s: const MeshSet&, t: Texture) -> const u8[:] {
+    let at = t.first + t.bytes;
+    return s.pixels[at..at + chain_bytes(t)];
+}
+
+// Appends a decoded texture to the set, with its compressed mips when it has some.
+fn push_texture(s: MeshSet&, d: const ttpf::DecodedTexture&, chain: const ttpf::MipChain&) -> i64 {
+    var t = Texture { width: d.width, height: d.height, mip: d.mip, key: d.key, first: s.pixels.len, bytes: d.rgba.len };
+    s.pixels.append(d.rgba);
+    if ttpf::level_count(chain) > 0 && chain.width == d.width && chain.height == d.height {
+        t.format = chain.format;
+        t.chain_levels = ttpf::level_count(chain);
+        s.pixels.append(chain.data);
+    }
+    s.textures.push(t);
+    return s.textures.len - 1;
+}
+
 // The mesh's vertex colours (4 bytes each), empty when it has none.
 fn colors_of(s: const MeshSet&, m: const Mesh&) -> const u8[:] {
     if m.color_first < 0 { return s.colors[0..0]; }
@@ -148,34 +186,74 @@ fn octa(w: u32) -> float3 {
     return float3 { x / l, y / l, z / l };
 }
 
+// A meshlet index buffer's layout: meshlet, triangle and remap counts, and
+// the width of a remap entry.
+struct MeshletLayout { meshlets: i64, triangles: i64, remaps: i64, remap_bytes: i64 }
+
+fn meshlet_bytes(l: MeshletLayout) -> i64 { 0x0c + 16 * l.meshlets + 4 * l.triangles + l.remap_bytes * l.remaps }
+
+// The header holds three 32-bit counts. The C# read only their low halves,
+// which holds while a geometry stays under 65536 triangles and remaps; big
+// ones (the _hi fragments) wrapped and read triangles as remaps. The full
+// counts are taken when they fit the buffer, and 32-bit remaps when the
+// geometry has more vertices than 16 bits address and the buffer holds them.
+fn meshlet_layout(ib: const u8[:], vertex_count: i64) -> MeshletLayout {
+    var l = MeshletLayout { meshlets: bytes::u16le(ib, 0), triangles: bytes::u16le(ib, 4), remaps: bytes::u16le(ib, 8), remap_bytes: 2 };
+    if ib.len < 12 { return l; }
+    let wide = MeshletLayout { meshlets: bytes::u32le(ib, 0), triangles: bytes::u32le(ib, 4), remaps: bytes::u32le(ib, 8), remap_bytes: 2 };
+    if meshlet_bytes(wide) <= ib.len { l = wide; }
+    if vertex_count > 65536 {
+        var four = l;
+        four.remap_bytes = 4;
+        if meshlet_bytes(four) <= ib.len { l = four; }
+    }
+    return l;
+}
+
 // Appends the meshlet-packed triangle list as vertex indices; returns how
 // many triangles were dropped (bad meshlet, remap or vertex, or degenerate).
+// A triangle names its meshlet in 11 bits and a meshlet its first remap in
+// 16: past 2048 meshlets or 65536 remaps they wrap, and are unwrapped in
+// order, as meshlets and their remaps are laid out.
 fn decode_meshlets(ib: const u8[:], vertex_count: i64, out: u32[>..]&) -> i64 {
     if ib.len < 10 { return 0; }
-    let n = bytes::u16le(ib, 0) as i64;
-    let ntri = bytes::u16le(ib, 4) as i64;
-    let nremap0 = bytes::u16le(ib, 8) as i64;
-
+    let l = meshlet_layout(ib, vertex_count);
+    let n = l.meshlets;
+    let ntri = l.triangles;
     let tri0 = 0x0c + 16 * n;
     let rem0 = tri0 + 4 * ntri;
-    let nremap = min(nremap0, max(0, ib.len - rem0) / 2);
+    let nremap = min(l.remaps, max(0, ib.len - rem0) / l.remap_bytes);
+
+    var bases: i64[>..] = [];
+    var wraps = 0;
+    for k in n {
+        if !bytes::fits(ib, 0x10 + 16 * k, 2) { break; }
+        let low = bytes::u16le(ib, 0x10 + 16 * k) as i64;
+        if nremap > 65536 && k > 0 && low < (bases[k - 1] & 0xffff) { wraps++; }
+        bases.push(low + 65536 * wraps);
+    }
 
     var dropped = 0;
+    var last_low: i64 = 0;
+    var meshlet_wraps = 0;
     for t in ntri {
         if tri0 + 4 * t + 4 > ib.len { break; }
         let w = bytes::u32le(ib, tri0 + 4 * t);
-        let ml = (w >> 21) as i64;
-        if ml >= n { dropped++; continue; }
-        let basei = bytes::u16le(ib, 0x10 + 16 * ml) as i64;
+        let low = (w >> 21) as i64;
+        if n > 2048 && low < last_low { meshlet_wraps++; }
+        last_low = low;
+        let ml = low + 2048 * meshlet_wraps;
+        if ml >= bases.len { dropped++; continue; }
+        let basei = bases[ml];
         var v: u32[3] = [0, 0, 0];
         var ok = true;
         for k in 3 {
             let rr = basei + ((w >> (7 * k)) & 0x7f);
-            let at = rem0 + 2 * rr;
-            if rr >= nremap || !bytes::fits(ib, at, 2) { ok = false; break; }
-            let val = bytes::u16le(ib, at);
+            let at = rem0 + l.remap_bytes * rr;
+            if rr >= nremap || !bytes::fits(ib, at, l.remap_bytes) { ok = false; break; }
+            let val: i64 = if l.remap_bytes == 4 { bytes::u32le(ib, at) } else { bytes::u16le(ib, at) };
             if val >= vertex_count { ok = false; break; }
-            v[k] = val;
+            v[k] = val as! u32;
         }
         if ok && v[0] != v[1] && v[1] != v[2] && v[0] != v[2] {
             out.append(v);

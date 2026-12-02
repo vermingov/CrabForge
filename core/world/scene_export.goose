@@ -23,7 +23,7 @@ fn collect_scene_from(set: model::MeshSet&, instances: model::Instance[>..]&, en
                       src: SceneSources&, catalog: const model::TextureCatalog?) -> i64 {
     clear_set(set);
     var loaded: LoadedModel[>..] = [];
-    let missing = load_models(set, src, catalog, false, loaded, keep_all_meshes, no_progress);
+    let missing = load_models(set, src, catalog, false, loaded, null, keep_all_meshes, no_progress);
     stable_sort(loaded) { a, b => a.hash < b.hash };
     var index_of = dictionary<u32, i64> {};
     for l, i in loaded {

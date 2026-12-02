@@ -16,6 +16,10 @@ import tests.gui_models_test;
 import tests.gui_view3d_test;
 import tests.gui_preview_fps_test;
 import tests.gui_export_all_test;
+import tests.gui_page_open_test;
+import tests.gui_world_links_test;
+import tests.gui_lod_skip_test;
+import tests.gui_pacing_test;
 
 fn main() {
     // Settings files these tests write go to scratch, never to the user's profile.
@@ -32,5 +36,9 @@ fn main() {
     test_gui_view3d();
     test_gui_preview_fps();
     test_gui_export_all();
+    test_gui_page_open();
+    test_gui_world_links();
+    test_gui_lod_skip();
+    test_gui_pacing();
     check::finish();
 }

@@ -9,7 +9,8 @@ uses less memory throughout, and writes smaller PNG files (see
 `cli/bench.sh` times whole CLI commands ([Results](#results)).
 `tools/bench` times the index operations on their own, at 1M and 3M entries
 ([The index on its own](#the-index-on-its-own)). `cli/parity.sh` checks that
-the two CLIs behave the same ([Parity](#parity)).
+the two CLIs behave the same ([Parity](#parity)). `tools/bench/world.sh`
+times opening and streaming a world in the GUI's own code ([Worlds](#worlds)).
 
 ## What was compared
 
@@ -286,3 +287,98 @@ In each of these the port prints the exception's message and exits 1.
 Both CLIs run with `LC_ALL=C`. The C# formats numbers by the user's locale
 (for example "0,0 min" under a Danish locale), while the port always prints
 them the invariant way.
+
+## Worlds
+
+There is no game data on the build machine, so the World page, the Peds and
+Models pages and streaming are timed on a synthetic world that has the
+game's shape where it matters for speed.
+
+**The world.** `python3 -I cli/fixture.py world GAME [SEED]` writes it in
+about 30 s (651 MB, seeded):
+- a 6 km map in 16 region archives of 1.5 km, each holding its own
+  buildings, LOD models, map blocks and archetype definitions;
+- 2,304 HD blocks of 125 m (about 41,000 HD entities, 18 per block on
+  average) whose entities point at LOD entities, 64 LOD blocks of 750 m, 16
+  SLOD1 blocks, one SLOD2 and one SLOD3 block, with LOD levels and parent
+  blocks set;
+- 24 interiors (rooms, portals) and 4 shared prop archives (800 props, 10%
+  of them in drawable dictionaries);
+- about 4,400 drawables of 150 to 30,000 vertices (quantized positions,
+  normals, colours, uvs, meshlet-packed triangles; 1-2 geometries of at most
+  16,000 vertices, 1-2 shaders). Archetypes are reused Zipf-style, as props
+  are in the game;
+- textures: 20% of the drawables embed a BC1/BC3/BC7 texture of 128-512 px
+  (tiled, full mips); the rest name streamed textures in 7 TTPF stores:
+  400 diffuse (BC1/BC3/BC7), 200 BC5 normals, 120 LOD atlases, 256-2048 px
+  (8% at 2048), full mip chains, Gfx10 S4K or D64K tiling, raw or zlib
+  chunks.
+
+**What it cannot show.** The pixels are pool bytes, not images, so decode
+cost per block is real but alpha and cutout analysis are not; there is no
+BCPack (nothing decodes it); every mesh is a dome, so the vertex cache and
+normal repair see unusually regular geometry; the index has 6,857 entries,
+far fewer than a game, so the page-open phases are also timed on the index
+benchmark's 1M-entry index (which has map blocks with bounds but no archives
+behind them); peds pieces are not part of the world.
+
+**The harness.** `tools/bench/world.sh [runs]` builds `crabforge_bench`,
+writes and indexes the world on first use (under
+`~/.cache/crabforge-bench/world`, with `XDG_DATA_HOME` pointing there), does
+one untimed run that writes the index snapshot and warms the OS file cache,
+then runs `crabforge_bench world` `runs` times in fresh processes and prints
+medians. `BENCH_EXE=<build>` times another build for an A/B comparison. The
+phases (`tools/bench/world.goose`) call the GUI's own code, with no window
+and no worker threads, one chunk at a time, so each phase's CPU time is its
+own:
+- `index.rfix`, `index.snapshot`: what `game::load` does when a folder
+  opens;
+- `open.places`, `open.grids`, `open.start`: the World page's place list,
+  its five map grids and Load world's start (`gui/pages/world_index.goose`,
+  shared with the page);
+- `catalog`: the texture catalog each worker builds;
+- `interior`: the first interior loaded as one scene;
+- `settle`: every chunk Load world wants from its start (58 chunks);
+- `fly`: a 3 km flight east at 60 m in 50 m steps (153 new chunks).
+
+  Each chunk is read and parsed (with the workers' per-block cache),
+  classified (`pick_chunk`), resolved, built (`build_scene_from`, catalog
+  at 128 px) and packed (`add_scene`).
+GPU uploads, frames and the threads are not in these numbers; perf-stream's
+`crabforge_streambench` drives the real page on a device for those.
+
+**Baseline** (HEAD 023161f code with the bench added, release build, median
+of 3 runs, CPU ms of the bench thread):
+
+| phase | CPU ms | what it made |
+|---|---|---|
+| index.rfix | 2.6 | 6,857 entries, 22 archives |
+| index.snapshot | 1.2 | 4,668 models |
+| open.places + grids + start | 3.5 | 2,410 places |
+| catalog | 4.9 | 7 stores, 720 textures |
+| interior | 287 | 65 models, 63k vertices, 91 textures (19 MB) |
+| settle | 1,290 | parse 75, build 1,206; 259 models, 699k vertices, 263 textures |
+| fly | 7,428 | build 7,343; 1,295 models, 7.7M vertices, 1,940 textures |
+| fly, per step | median 4.4, p95 478, max 2,609 | main-thread share: median 0.04, max 0.36 |
+
+`build_scene_from` (inflating, mesh decoding, texture decoding, batching)
+is 95% of the chunk work.
+
+**Page open at 1M entries.** The UI thread's work when the World, Models and
+Peds pages open, on the index benchmark's 1M-entry index (49,845 places,
+171,657 model rows), old and new builds taking turns, median of 5 runs, ms:
+
+| work | before | after | how |
+|---|---|---|---|
+| World place list | 124 | 34 | sorted on upper-cased copies with an 8-byte prefix key, not `upper()` per compared byte |
+| World map grids (5 levels) | 111 | 40 | each cell's items placed by counting in a dense table, not by sorting every cell hit |
+| Models list, open | 473 | 233 | the sort order is made once per sort and annotation (same keys as above) |
+| Models search "a" / "prop" | 395 / 213 | 19 / 39 | a search only filters the sorted order; Location tested once per archive |
+| Models sort by Type | 81 | 37 | |
+| Peds face presets request | 495 | 15 | one pass grouping rows by archive, not one pass per archive |
+| Peds face donors | 45 | 16 | the name-dedupe set only takes the linked heads |
+
+Every list is the same as before: the Goose tests in
+`tests/gui_page_open_test.goose` compare each against the plain definition,
+and on the 1M index the face rows (172 rows over 111 archives) and 84 Models
+search, sort and group combinations matched the old code exactly.

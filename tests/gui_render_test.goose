@@ -10,6 +10,8 @@ import gui.render.atmosphere;
 import gui.render.streaming;
 import gui.render.mesh_data;
 import core.model.mesh;
+import core.ttpf.format;
+import core.ttpf.decoder;
 import core.world.map_grid;
 import ui;
 import gui.theme;
@@ -141,6 +143,28 @@ fn mesh_data() {
     check::that(msg.hi == float3 { 1.0, 2.0, 0.0 } && msg.lo == float3_0, "bounds of the vertices");
     check::eq(msg.vertices[3], 0x7f0000 | 0x7f000000, "the face normal (+z) packed with full alpha");
     check::that(msg.parts.len == 1 && msg.parts[0].texture == -1 && !msg.parts[0].blend, "untextured, opaque");
+
+    // A texture with its own compressed mips goes as those, one without as its pixels.
+    var d = ttpf::DecodedTexture { width: 8, height: 4, key: 5, .. };
+    push_n(d.rgba, 200 as u8, 8 * 4 * 4);
+    var chain = ttpf::MipChain { format: ttpf::TtpfFormat.Bc1, width: 8, height: 4, .. };
+    push_n(chain.data, 1 as u8, 16);
+    chain.level_ends.push(16);
+    push_n(chain.data, 2 as u8, 8);
+    chain.level_ends.push(24);
+    s.meshes[0].texture = model::push_texture(s, d, chain);
+    let none = ttpf::MipChain { .. };
+    d.key = 6;
+    s.meshes[0].normal_map = model::push_texture(s, d, none);
+    let tex = render::mesh_set_message(s, 3);
+    check::eq(tex.textures.len, 2, "both textures sent");
+    if tex.textures.len == 2 {
+        let a = tex.textures[0];
+        check::that(a.format == ttpf::TtpfFormat.Bc1 && a.levels == 2 && a.bytes == 24, "the chained texture goes as its two BC1 levels");
+        check::that(tex.pixels[a.first] == 1 && tex.pixels[a.first + 23] == 2, "the chain's bytes are sent");
+        let b = tex.textures[1];
+        check::that(b.format == ttpf::TtpfFormat.Rgba8 && b.bytes == 8 * 4 * 4 && tex.pixels[b.first] == 200, "the other goes as RGBA8");
+    }
 }
 
 fn fitting() {
@@ -296,8 +320,9 @@ fn glsl_calls(hlsl: const u8[:]) -> u8[>..] {
 }
 
 fn hlsl() {
-    let names = ["mesh vs", "instanced vs", "mesh fs", "sky vs", "sky fs", "water vs", "water fs", "grid vs", "grid fs"];
-    let blobs = [render::MESH_VS, render::MESH_INSTANCED_VS, render::MESH_FS, render::SKY_VS, render::SKY_FS,
+    let names = ["mesh vs", "instanced vs", "mesh fs", "mesh solid fs", "sky vs", "sky fs", "water vs", "water fs", "grid vs",
+                 "grid fs"];
+    let blobs = [render::MESH_VS, render::MESH_INSTANCED_VS, render::MESH_FS, render::MESH_SOLID_FS, render::SKY_VS, render::SKY_FS,
                  render::WATER_VS, render::WATER_FS, render::GRID_VS, render::GRID_FS];
     for b, i in blobs {
         let text = hlsl_of(b);

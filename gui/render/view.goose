@@ -156,9 +156,9 @@ fn view_widget(ctx: ui::Context, id: i64) -> ui::Rect {
     // Truncated, as the original's (int)(Bounds.Width * scale).
     let w = max(1, (r.w * scale) as! i64);
     let h = max(1, (r.h * scale) as! i64);
-    render_view(id, w, h);
+    let drawn = render_view(id, w, h);
     ui::draw_image(ctx, r, ui::texture_image(v.resolve), ui::rgb(255, 255, 255));
-    update_stats(v, gfx::time(), (gfx::time() - start) * 1000.0);
+    update_stats(v, gfx::time(), (gfx::time() - start) * 1000.0, drawn);
     return r;
 }
 

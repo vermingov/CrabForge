@@ -19,14 +19,31 @@ fn badge_h() -> f32 { 11.0 * 2380.0 / 2048.0 + 4.0 }
 
 fn highlight_w(card_w: f32) -> f32 { card_w - 2.0 * CARD_PAD - 2.0 - 14.0 }
 
-fn card_h(r: stores::Release, card_w: f32) -> f32 {
+fn measure_card(r: stores::Release, card_w: f32) -> f32 {
     var h = 2.0 * CARD_PAD + badge_h() + 6.0 + 4.0;
     for line in stores::HIGHLIGHTS[r.first..r.first + r.count] { h += 4.0 + wrapped_h(theme::fonts.text, line, highlight_w(card_w), LINE_H); }
     return h;
 }
 
-fn release_card(ctx: ui::Context, r: stores::Release, w: f32) {
-    let h = card_h(r, w);
+// The cards' heights, kept while the width and font stay: wrapping every
+// release's notes twice a frame cost most of a core while the dialog was open.
+var heights: f32[>..] = [];
+var heights_w: f32 = -1.0;
+var heights_font = ui::Font { id: 0 };
+
+fn card_h(i: i64, card_w: f32) -> f32 {
+    if card_w != heights_w || theme::fonts.text != heights_font || heights.len != stores::RELEASES.len {
+        heights.clear();
+        for r in stores::RELEASES { heights.push(measure_card(r, card_w)); }
+        heights_w = card_w;
+        heights_font = theme::fonts.text;
+    }
+    return heights[i];
+}
+
+fn release_card(ctx: ui::Context, i: i64, w: f32) {
+    let h = card_h(i, w);
+    let r = stores::RELEASES[i];
     ui::layout_space_begin(ctx, ui::STATIC, h, 64);
     ui::layout_space_push(ctx, ui::rect(0.0, 0.0, w, h));
     card(ctx, theme::pal.card, 6.0);
@@ -80,7 +97,7 @@ fn draw_changelog(ctx: ui::Context, w: f32, h: f32) {
     let list_h = dh - s.y - 12.0 - 12.0 - theme::DIALOG.h - 16.0;
     let card_w = s.w;
     var content_h: f32 = 0.0;
-    for r in stores::RELEASES { content_h += card_h(r, card_w) + CARD_GAP; }
+    for i in stores::RELEASES.len { content_h += card_h(i, card_w) + CARD_GAP; }
     gap(ctx, 12.0);
     ui::layout_space_begin(ctx, ui::STATIC, list_h, 1);
     ui::layout_space_push(ctx, ui::rect(s.x, 0.0, card_w, list_h));
@@ -90,8 +107,8 @@ fn draw_changelog(ctx: ui::Context, w: f32, h: f32) {
     st.window.group_padding = float2 { 0.0, 0.0 };
     ui::push_style(ctx, st);
     if ui::group_begin(ctx, "changelog_list", ui::WINDOW_NO_SCROLLBAR) {
-        for r in stores::RELEASES {
-            release_card(ctx, r, card_w);
+        for i in stores::RELEASES.len {
+            release_card(ctx, i, card_w);
             gap(ctx, CARD_GAP);
         }
         ui::group_end(ctx);

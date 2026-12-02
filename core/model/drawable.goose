@@ -21,11 +21,8 @@ fn catalog_texture(c: const TextureCatalog&, s: MeshSet&, hash: u64) -> i64 {
     if known { return known; }
     var index = -1;
     var d = ttpf::DecodedTexture { .. };
-    if catalog_decode(c, hash, d) {
-        s.textures.push(Texture { width: d.width, height: d.height, mip: d.mip, key: d.key, first: s.pixels.len, bytes: d.rgba.len });
-        s.pixels.append(d.rgba);
-        index = s.textures.len - 1;
-    }
+    var chain = ttpf::MipChain { .. };
+    if catalog_decode_blocks(c, hash, d, chain) { index = push_texture(s, d, chain); }
     s.streamed.insert(hash, index);
     return index;
 }
@@ -162,7 +159,7 @@ fn extract_meshes(r: carve::Res, s: MeshSet&, catalog: const TextureCatalog? = n
         scratch.uvs.clear();
         scratch.colors.clear();
         scratch.indices.clear();
-        var m = Mesh { group: group, .. };
+        var m = Mesh { group: group, vertex_buffer: g.vertex_buffer, .. };
         decode_mesh(buffer_span(r.gfx, vb), vb.blob, buffer_span(r.gfx, bufs[g.index_buffer]), scratch, m);
         if m.vertex_count == 0 || m.index_count == 0 { continue; }
 

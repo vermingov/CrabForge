@@ -78,17 +78,22 @@ fn read_blocks(s: const TtpfStore&, t: const TtpfTexture&, max_dim: u32, chain: 
 fn blocks(t: const TtpfTexture&, data: const u8[:], mip: u32, chain: MipChain&) -> bool {
     chain.level_ends.clear();
     chain.data.clear();
-    let fmt = format_of(t);
     let l, ok = layout(t);
-    if block_dim(fmt) != 4 || fmt == TtpfFormat.Bc6U || fmt == TtpfFormat.Bc6S || !ok { return false; }
-    if !is_pow2(t.width) || !is_pow2(t.height) || mip >= l.mips.len { return false; }
-    let w = max(t.width >> mip, 1);
-    let h = max(t.height >> mip, 1);
+    return ok && chain_from(l, format_of(t), t.width, t.height, data, mip, chain);
+}
+
+// blocks() for any tiled width x height texture of format fmt laid out as l.
+fn chain_from(l: const Gfx10Layout&, fmt: TtpfFormat, width: u32, height: u32, data: const u8[:], mip: u32,
+              chain: MipChain&) -> bool {
+    if block_dim(fmt) != 4 || fmt == TtpfFormat.Bc6U || fmt == TtpfFormat.Bc6S { return false; }
+    if !is_pow2(width) || !is_pow2(height) || mip >= l.mips.len { return false; }
+    let w = max(width >> mip, 1);
+    let h = max(height >> mip, 1);
     if w % 4 != 0 || h % 4 != 0 { return false; }
 
     let bpe = bytes_per_elem(fmt) as i64;
     for m in (mip as i64)..l.mips.len {
-        let need = (div_ceil(max(t.width >> m, 1), 4) as i64) * div_ceil(max(t.height >> m, 1), 4) * bpe;
+        let need = (div_ceil(max(width >> m, 1), 4) as i64) * div_ceil(max(height >> m, 1), 4) * bpe;
         let place = l.mips[m];
         if (place.width as i64) * place.height * bpe != need { break; }
         untile_slice(l, data, m, 0, chain.data);

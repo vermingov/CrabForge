@@ -59,6 +59,10 @@ fn exe_path(out: u8[>..]&) -> bool {
 extern fn cf_is_windows() -> i32;
 fn is_windows() -> bool { cf_is_windows() != 0 }
 
+extern fn cf_physical_memory() -> i64;
+// The machine's physical memory in bytes; 0 when unknown.
+fn physical_memory() -> i64 { cf_physical_memory() }
+
 extern fn cf_list_dir_raw(path: const u8&, out: u8[>..]&) -> i32;
 
 // The directory's entries in the file system's own order, hidden ones left

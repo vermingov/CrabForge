@@ -131,3 +131,64 @@ fn cmd_export_area(root: const u8[:], place_name: const u8[:], radius: f32, outp
     print(n0(model_count(set)), " models, ", n0(instances.len), " objects (", n0(missing), " models missing) -> ", glb);
     return 0;
 }
+
+// One entity near a place, for `entities`: its block and what it is.
+struct NearEntity { e: world::MapEntity, row: i64 }
+
+fn level_text(l: world::LodLevel) -> const u8[:] {
+    match l { Hd => "hd", Lod => "lod", Slod1 => "slod1", Slod2 => "slod2", Slod3 => "slod3", OrphanHd => "orphan-hd",
+              Slod4 => "slod4", Unknown => "unknown" }
+}
+
+// Every entity within `radius` of a map block's centre, one row each, with
+// what World does with it (drawn as HD, or a LOD parent drawn only far
+// away) and a mark on copies of the same model at the same spot. For
+// telling why buildings stand inside each other: a copy, a LOD shell next
+// to its building, or two versions of one place.
+fn cmd_entities(root: const u8[:], place_name: const u8[:], radius: f32) -> i32 {
+    var ix = index::Index { .. };
+    load(ix, root);
+    var place = -1;
+    for e, i in ix.entries {
+        if e.tag == "mp" && eq_ci(index::name(ix, e), place_name) { place = i; break; }
+    }
+    if place < 0 || !index::has_bounds(ix.entries[place]) {
+        err_line(str("'", place_name, "' is not an indexed map block. Try 'crabforge list ", root, " MapPlacements'."));
+        return 1;
+    }
+    var ml = index::ModelLookup { .. };
+    index::build_model_lookup(ml, ix);
+    let c = ix.entries[place].bounds;
+    var near: NearEntity[>..] = [];
+    var sys: u8[>..] = [];
+    var gfx: u8[>..] = [];
+    for b, k in ix.entries {
+        if b.tag != "mp" || !index::has_bounds(b) { continue; }
+        if distance2(b.bounds.x, b.bounds.y, c.x, c.y) > radius + b.bounds.w { continue; }
+        if !carve::load(archive_file(ix, root, b), index::streams_of(ix, b), sys, gfx, false) { continue; }
+        var mp = world::MapPlacement { .. };
+        if !world::parse_placement(carve::Res { sys: sys, gfx: gfx }, mp) { continue; }
+        for x in mp.entities {
+            if distance2(x.position.x, x.position.y, c.x, c.y) <= radius { near.push(NearEntity { e: x, row: k }); }
+        }
+    }
+    print(n0(near.len), " entities within ", f(radius, 0), " m of ", index::name(ix, ix.entries[place]));
+    for n, i in near {
+        var line: u8[>..] = [];
+        let m = ml.models.get(n.e.archetype);
+        if m { index::model_ref_name(line, ix, m); } else { line.append("0x"); format_uint(line, n.e.archetype, 16, 8, '0'); }
+        let p = n.e.position;
+        format(line, "  at ", f(p.x, 1), " ", f(p.y, 1), " ", f(p.z, 1), "  level ", level_text(n.e.level));
+        line.append(if index::is_lod_parent(ml, ix, n.e) { "  lod-parent" } else { "  drawn-hd" });
+        format(line, "  lod ", f(index::lod_distance(ml, n.e), 0), "  block ", index::name(ix, ix.entries[n.row]));
+        for o in near[..i] {
+            let d = o.e.position - p;
+            if o.e.archetype == n.e.archetype && d.x * d.x + d.y * d.y + d.z * d.z < 0.25 {
+                format(line, "  COPY of the one in ", index::name(ix, ix.entries[o.row]));
+                break;
+            }
+        }
+        print(line);
+    }
+    return 0;
+}

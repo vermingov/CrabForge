@@ -5,7 +5,8 @@
 //
 // All views share one pool of draws and textures, each draw tagged with its
 // view and chunk, so a page owns nothing but its View. A chunk's draws are
-// released together; textures are shared between chunks by key and counted.
+// released together, with the vertex, index and instance buffers its draws
+// share; textures are shared between chunks by key and counted.
 
 import std;
 import vec;
@@ -18,6 +19,8 @@ import gui.render.pointer;
 import gui.render.spin;
 import gui.render.atmosphere;
 import gui.render.mesh_data;
+import core.ttpf.format;
+import core.ttpf.decoder;
 import gui.render.shaders;
 import core.netfmt;
 import core.index.game_index;
@@ -51,11 +54,14 @@ struct Draw {
     view: i64,
     key: i64,
     level: i64,
-    vbuf: gfx::Buffer,
+    vbuf: gfx::Buffer,              // the chunk's buffers (MeshBuffers)
     ibuf: gfx::Buffer,
     index_size: i64,
+    first_index: i64,
+    base_vertex: i64,
     count: i64,
     inst: gfx::Buffer,              // 0: drawn once
+    first_instance: i64,
     instances: i64,
     tex: i64[7],                    // texture slots: base, normal, mask, layers 0-3; -1 none
     layer_count: i64,
@@ -66,8 +72,19 @@ struct Draw {
     center: float3,                 // y up
     radius: f32,
     triangles: i64,
-    owns_mesh: bool,                // releases vbuf, ibuf and the texture references
-    owns_inst: bool,
+    owns_tex: bool,                 // releases the texture references
+}
+
+// One chunk's buffers, which all its draws share: one buffer per kind
+// rather than per draw, since SDL's Vulkan backend looks up every buffer a
+// frame binds in a list of those bound before, so thousands cost O(n^2).
+struct MeshBuffers {
+    view: i64,
+    key: i64,
+    vbuf: gfx::Buffer,
+    narrow: gfx::Buffer,            // the 16-bit indices of parts up to 65536 vertices
+    wide: gfx::Buffer,              // the 32-bit indices of larger parts
+    inst: gfx::Buffer,
 }
 
 // A texture and its detail streaming state (ModelViewport.GpuTexture):
@@ -92,22 +109,26 @@ fn ::hash(k: render::TexKey) -> u64 { hash_combine(hash(k.key), hash(k.width)) }
 
 root struct Pool {
     draws: Draw[>..] = [],
+    buffers: MeshBuffers[>..] = [],
     textures: GpuTex[>..] = [],
     tex_of: dictionary<TexKey, i64> = dictionary<TexKey, i64> {},
     free_tex: i64[>..<] = [],
     texture_bytes: i64 = 0,
     detail_bytes: i64 = 0,             // of textures sharper than they were uploaded
+    native: u32 = 0,                   // native_bit()s of the compressed formats the device samples
     detail_in_flight: i64 = 0,
     detail_at: f64 = -1000.0,
     detail_eye: float3 = float3 { 0.0, 0.0, 0.0 },
     detail_dirty: bool = false,
     sorted: bool = true,
+    revision: i64 = 0,                 // bumped when a draw comes or goes or a texture is swapped
 }
 
 struct Pipelines {
     opened: i64 = -1,
     mesh: gfx::Pipeline[2] = [gfx::Pipeline { 0 }; 2],        // opaque, blended
     instanced: gfx::Pipeline[2] = [gfx::Pipeline { 0 }; 2],
+    solid: gfx::Pipeline[2] = [gfx::Pipeline { 0 }; 2],        // opaque, not cut out: mesh, instanced
     wire: gfx::Pipeline[2] = [gfx::Pipeline { 0 }; 2],
     sky: gfx::Pipeline = gfx::Pipeline { 0 },
     water: gfx::Pipeline = gfx::Pipeline { 0 },
@@ -117,6 +138,11 @@ struct Pipelines {
     sampler: gfx::Sampler = gfx::Sampler { 0 },
     white: gfx::Texture = gfx::Texture { 0 },
 }
+
+// What a view's last frame was drawn from: a frame that would be drawn
+// from the same is not drawn again, its image stays.
+struct Shown { revision: i64 = -1, w: i64 = 0, h: i64 = 0, cam: Camera = Camera {}, world: bool = false,
+               time_of_day: f64 = 0.0, show_water: bool = false, wireframe: bool = false, show_textures: bool = false }
 
 // One viewport: its camera, its target, what it was told to show, and what
 // its last frames cost.
@@ -155,9 +181,11 @@ struct View {
     stats: u8[..240] = "",
     stats_at: f64 = 0.0,
     frames: i64 = 0,
+    drew_since: bool = false,      // drew since the stats line was last made
     frame_ms: f64 = 0.0,
     draws: i64 = 0,
     triangles: i64 = 0,
+    shown: Shown = Shown {},
 }
 
 var pool = Pool {};
@@ -189,7 +217,10 @@ fn make_pipelines() {
         pipes.instanced[k] = gfx::pipeline(MESH_INSTANCED_VS, MESH_FS, mesh_desc(blended, false, true));
         pipes.wire[k] = gfx::pipeline(MESH_VS, MESH_FS, mesh_desc(blended, true, false));
     }
-    pipes.sky = gfx::pipeline(SKY_VS, SKY_FS);
+    pipes.solid[0] = gfx::pipeline(MESH_VS, MESH_SOLID_FS, mesh_desc(false, false, false));
+    pipes.solid[1] = gfx::pipeline(MESH_INSTANCED_VS, MESH_SOLID_FS, mesh_desc(false, false, true));
+    pipes.sky = gfx::pipeline(SKY_VS, SKY_FS, gfx::PipelineDesc {
+        depth_test: true, depth_write: false, depth_compare: gfx::COMPARE_LESS_EQUAL });
     pipes.water = gfx::pipeline(WATER_VS, WATER_FS, gfx::PipelineDesc {
         depth_test: true, depth_write: true, depth_compare: gfx::COMPARE_LESS_EQUAL, blend: gfx::BLEND_PREMULTIPLIED });
     pipes.grid = gfx::pipeline(GRID_VS, GRID_FS, gfx::PipelineDesc {
@@ -207,12 +238,14 @@ fn make_pipelines() {
     gfx::update_texture(pipes.white, px);
     // Everything uploaded before was released with the device.
     pool.draws.clear();
+    pool.buffers.clear();
     pool.textures.clear();
     pool.tex_of.clear();
     pool.free_tex.clear();
     pool.texture_bytes = 0;
     pool.detail_bytes = 0;
     pool.detail_in_flight = 0;
+    pool.native = native_formats();
     pool.sorted = true;
     for &v in views { v.color = gfx::Texture { 0 }; v.depth = gfx::Texture { 0 }; v.resolve = gfx::Texture { 0 }; v.w = 0; v.chunks = 0; }
 }
@@ -228,6 +261,65 @@ fn create_texture(rgba: const u8[:], width: u32, height: u32) -> gfx::Texture, i
     return t, rgba.len * 4 / 3;
 }
 
+fn native_formats() -> u32 {
+    var mask: u32 = 0;
+    if gfx::format_supported(gfx::BC1, gfx::SAMPLED) { mask |= native_bit(ttpf::TtpfFormat.Bc1); }
+    if gfx::format_supported(gfx::BC3, gfx::SAMPLED) { mask |= native_bit(ttpf::TtpfFormat.Bc3); }
+    if gfx::format_supported(gfx::BC7, gfx::SAMPLED) { mask |= native_bit(ttpf::TtpfFormat.Bc7); }
+    return mask;
+}
+
+fn gfx_format(f: ttpf::TtpfFormat) -> i32 {
+    match f {
+        Bc1 => gfx::BC1,
+        Bc3 => gfx::BC3,
+        _ => gfx::BC7,
+    }
+}
+
+// Whether `data` is exactly `levels` mips of a w x h chain of format f's
+// blocks, at most as many as w x h has.
+fn chain_fits(f: ttpf::TtpfFormat, w: u32, h: u32, levels: i64, data: const u8[:]) -> bool {
+    if levels < 1 || levels > ilog2(max(w, h)) + 1 || w % 4 != 0 || h % 4 != 0 { return false; }
+    var n = 0;
+    for k in levels { n += ttpf::block_level_bytes(f, w, h, k); }
+    return n == data.len;
+}
+
+// A compressed texture with its own mips; bytes as create_texture.
+fn create_compressed(f: ttpf::TtpfFormat, w: u32, h: u32, levels: i64, data: const u8[:]) -> gfx::Texture, i64 {
+    let t = gfx::texture(gfx::TextureDesc { format: gfx_format(f), usage: gfx::SAMPLED, width: w as i32,
+                                            height: h as i32, mips: levels as i32 });
+    if t.id == 0 { return t, 0; }
+    var start = 0;
+    for k in levels {
+        let end = start + ttpf::block_level_bytes(f, w, h, k);
+        if !gfx::update_texture(t, gfx::Region { mip: k as i32 }, data[start..end]) {
+            gfx::release(t);
+            return gfx::Texture { 0 }, 0;
+        }
+        start = end;
+    }
+    return t, data.len;
+}
+
+// A texture from a worker's pixels: RGBA8, or a compressed mip chain, which
+// a device that cannot sample its format gets decoded to RGBA8 here. None
+// when the pixels don't fit what they say they are.
+fn upload_pixels(f: ttpf::TtpfFormat, w: u32, h: u32, levels: i64, data: const u8[:]) -> gfx::Texture, i64 {
+    if f == ttpf::TtpfFormat.Rgba8 {
+        if data.len != 4 * (w as i64) * h { return gfx::Texture { 0 }, 0; }
+        return create_texture(data, w, h);
+    }
+    if !ttpf::gpu_takes(f) || !chain_fits(f, w, h, levels, data) { return gfx::Texture { 0 }, 0; }
+    if (native_bit(f) & pool.native) == 0 {
+        var rgba: u8[>..] = [];
+        ttpf::to_rgba(f, data[..ttpf::block_level_bytes(f, w, h, 0)], w, h, rgba);
+        return create_texture(rgba, w, h);
+    }
+    return create_compressed(f, w, h, levels, data);
+}
+
 fn acquire_texture(m: const MeshMsg&, i: i32) -> i64 {
     if i < 0 || i >= m.textures.len { return -1; }
     let r = m.textures[i];
@@ -240,8 +332,8 @@ fn acquire_texture(m: const MeshMsg&, i: i32) -> i64 {
             return slot;
         }
     }
-    if r.first < 0 || r.first + r.bytes > m.pixels.len || r.bytes != 4 * (r.width as i64) * r.height { return -1; }
-    let t, bytes = create_texture(m.pixels[r.first..r.first + r.bytes], r.width, r.height);
+    if r.first < 0 || r.bytes < 0 || r.first + r.bytes > m.pixels.len { return -1; }
+    let t, bytes = upload_pixels(r.format, r.width, r.height, r.levels, m.pixels[r.first..r.first + r.bytes]);
     if t.id == 0 { return -1; }
     let g = GpuTex { tex: t, key: r.key, width: r.width, refs: 1, bytes: bytes, base: max(r.width, r.height),
                      size: max(r.width, r.height) };
@@ -267,74 +359,87 @@ fn release_texture(slot: i64) {
 
 // --- chunks ---------------------------------------------------------------------
 
-fn release_draw(d: Draw) {
-    if d.owns_mesh {
-        gfx::release(d.vbuf);
-        gfx::release(d.ibuf);
-        for t in d.tex { release_texture(t); }
-    }
-    if d.owns_inst { gfx::release(d.inst); }
+fn release_buffers(b: MeshBuffers) {
+    for buf in [b.vbuf, b.narrow, b.wide, b.inst] { if buf.id != 0 { gfx::release(buf); } }
 }
 
-// Drops the draws for which `drop(d)` holds, keeping the others in order.
+// Drops the draws, and the chunk buffers, for which `drop(view, key)` holds,
+// keeping the others in order.
 fn drop_draws<F>() {
     var w = 0;
     for i in pool.draws.len {
         let d = pool.draws[i];
-        if F(d) {
-            release_draw(d);
+        if F(d.view, d.key) {
+            if d.owns_tex { for t in d.tex { release_texture(t); } }
             continue;
         }
         pool.draws[w] = d;
         w++;
     }
     pool.draws.resize(w);
+    pool.revision += 1;
+    w = 0;
+    for i in pool.buffers.len {
+        let b = pool.buffers[i];
+        if F(b.view, b.key) {
+            release_buffers(b);
+            continue;
+        }
+        pool.buffers[w] = b;
+        w++;
+    }
+    pool.buffers.resize(w);
 }
 
 fn remove_chunk(view: i64, key: i64) {
     var found = false;
-    drop_draws() { d => if d.view == view && d.key == key { found = true; true } else { false } };
+    drop_draws() { dv, dk => if dv == view && dk == key { found = true; true } else { false } };
     if found && key != SINGLE_KEY { views[view].chunks -= 1; }
 }
 
 fn clear_view(view: i64) {
-    drop_draws() { d => d.view == view };
+    drop_draws() { dv, dk => dv == view };
     views[view].chunks = 0;
     views[view].has_single = false;
 }
 
-// Uploads a part's vertices and its indices, 16-bit where they fit.
-fn mesh_buffers(m: const MeshMsg&, p: Part, d: Draw&) -> bool {
-    if p.first_vertex < 0 || p.vertex_count <= 0 || (p.first_vertex + p.vertex_count) * STRIDE > m.vertices.len { return false; }
-    if p.first_index < 0 || p.index_count < 3 || p.first_index + p.index_count > m.indices.len { return false; }
-    let idx = m.indices[p.first_index..p.first_index + p.index_count];
-    d.vbuf = gfx::vertex_buffer(bytes_of(m.vertices[p.first_vertex * STRIDE..(p.first_vertex + p.vertex_count) * STRIDE]));
-    if p.vertex_count <= 65536 {
-        var narrow: u16[>..] = [];
-        for i in idx { narrow.push(i as! u16); }
-        d.ibuf = gfx::index_buffer(bytes_of(narrow));
-        d.index_size = 2;
-    } else {
-        d.ibuf = gfx::index_buffer(bytes_of(idx));
-        d.index_size = 4;
-    }
-    d.count = p.index_count;
-    if d.vbuf.id == 0 || d.ibuf.id == 0 {
-        gfx::release(d.vbuf);
-        gfx::release(d.ibuf);
-        return false;
-    }
-    return true;
+fn part_fits(m: const MeshMsg&, p: Part) -> bool {
+    p.first_vertex >= 0 && p.vertex_count > 0 && (p.first_vertex + p.vertex_count) * STRIDE <= m.vertices.len &&
+    p.first_index >= 0 && p.index_count >= 3 && p.first_index + p.index_count <= m.indices.len
 }
 
-fn part_draw(m: const MeshMsg&, p: Part) -> Draw, bool {
+// The message's vertices in one buffer and its parts' indices in two, 16-bit
+// where a part's fit; `at` gets each part's first index in its buffer, -1
+// for a part left out.
+fn mesh_buffers(m: const MeshMsg&, b: MeshBuffers&, at: i64[>..]&) {
+    var narrow: u16[>..] = [];
+    var wide: u32[>..] = [];
+    for p in m.parts {
+        if !part_fits(m, p) { at.push(-1); continue; }
+        let idx = m.indices[p.first_index..p.first_index + p.index_count];
+        if p.vertex_count <= 65536 {
+            at.push(narrow.len);
+            for i in idx { narrow.push(i as! u16); }
+        } else {
+            at.push(wide.len);
+            wide.append(idx);
+        }
+    }
+    if narrow.len + wide.len == 0 { return; }
+    b.vbuf = gfx::vertex_buffer(bytes_of(m.vertices));
+    if narrow.len > 0 { b.narrow = gfx::index_buffer(bytes_of(narrow)); }
+    if wide.len > 0 { b.wide = gfx::index_buffer(bytes_of(wide)); }
+}
+
+fn part_draw(m: const MeshMsg&, p: Part, b: MeshBuffers, first_index: i64) -> Draw, bool {
+    let narrow = p.vertex_count <= 65536;
     var d = Draw { view: m.view, key: m.key, level: clamp(m.level, 0, MAX_LEVEL),
-                   vbuf: gfx::Buffer { 0 }, ibuf: gfx::Buffer { 0 }, index_size: 4, count: 0,
-                   inst: gfx::Buffer { 0 }, instances: 1, tex: [-1; 7], layer_count: 0,
+                   vbuf: b.vbuf, ibuf: if narrow { b.narrow } else { b.wide }, index_size: if narrow { 2 } else { 4 },
+                   first_index: first_index, base_vertex: p.first_vertex, count: p.index_count,
+                   inst: gfx::Buffer { 0 }, first_instance: 0, instances: 1, tex: [-1; 7], layer_count: 0,
                    cutout: p.cutout, blend: p.blend, small: p.small, hidden: p.instanced,
-                   center: to_y_up(p.center), radius: p.radius, triangles: p.triangles,
-                   owns_mesh: true, owns_inst: false };
-    if !mesh_buffers(m, p, d) { return d, false; }
+                   center: to_y_up(p.center), radius: p.radius, triangles: p.triangles, owns_tex: true };
+    if first_index < 0 || d.vbuf.id == 0 || d.ibuf.id == 0 { return d, false; }
     d.tex[0] = acquire_texture(m, p.texture);
     d.tex[1] = acquire_texture(m, p.normal);
     if p.layer_count > 0 {
@@ -356,52 +461,60 @@ fn upload(m: const MeshMsg&) {
     make_pipelines();
     if m.view < 0 || m.view >= MAX_VIEWS { return; }
     if m.generation < views[m.view].generation { return; }
-    if m.key == SINGLE_KEY { clear_view(m.view); } else { remove_chunk(m.view, m.key); }
+    if m.piece == 0 {
+        if m.key == SINGLE_KEY { clear_view(m.view); } else { remove_chunk(m.view, m.key); }
+    }
     let first = pool.draws.len;
+    var b = MeshBuffers { view: m.view, key: m.key, vbuf: gfx::Buffer { 0 }, narrow: gfx::Buffer { 0 },
+                          wide: gfx::Buffer { 0 }, inst: gfx::Buffer { 0 } };
+    var at: i64[>..] = [];
+    mesh_buffers(m, b, at);
     var drawn: i64[>..] = [];            // each part's draw, -1 if it failed
-    for p in m.parts {
-        let d, ok = part_draw(m, p);
+    for p, i in m.parts {
+        let d, ok = part_draw(m, p, b, at[i]);
         drawn.push(if ok { pool.draws.len } else { -1 });
         if ok { pool.draws.push(d); }
     }
+    if m.transforms.len > 0 && pool.draws.len > first { b.inst = gfx::vertex_buffer(bytes_of(m.transforms)); }
     for g in m.groups {
+        if b.inst.id == 0 { break; }
         if g.count <= 0 || g.first_transform < 0 || g.first_transform + g.count > m.transforms.len { continue; }
         if g.first_part < 0 || g.first_part + g.part_count > m.parts.len { continue; }
-        let inst = gfx::vertex_buffer(bytes_of(m.transforms[g.first_transform..g.first_transform + g.count]));
-        if inst.id == 0 { continue; }
-        var owner = true;
         for k in g.part_count {
-            let at = drawn[g.first_part + k];
-            if at < 0 { continue; }
-            var d = pool.draws[at];
+            let at_draw = drawn[g.first_part + k];
+            if at_draw < 0 { continue; }
+            var d = pool.draws[at_draw];
             d.hidden = false;
-            d.owns_mesh = false;
-            d.inst = inst;
+            d.owns_tex = false;
+            d.inst = b.inst;
+            d.first_instance = g.first_transform;
             d.instances = g.count;
-            d.owns_inst = owner;
             d.center = to_y_up(g.center);
             d.radius = g.radius;
             d.small = g.small;
             d.triangles = d.count / 3 * g.count;
             pool.draws.push(d);
-            owner = false;
         }
-        if owner { gfx::release(inst); }
     }
+    if b.vbuf.id != 0 { pool.buffers.push(b); }
     let v .= views[m.view];
     if m.key == SINGLE_KEY {
-        v.has_single = pool.draws.len > first;
-        if v.has_single { fit_bounds(v.cam, to_y_up_box_lo(m.lo, m.hi), to_y_up_box_hi(m.lo, m.hi), m.scene); }
-    } else if pool.draws.len > first {
+        let had = m.piece > 0 && v.has_single;
+        v.has_single = had || pool.draws.len > first;
+        if v.has_single && !had { fit_bounds(v.cam, to_y_up_box_lo(m.lo, m.hi), to_y_up_box_hi(m.lo, m.hi), m.scene); }
+    } else if pool.draws.len > first && m.piece == 0 {
         v.chunks += 1;
     }
     pool.sorted = false;
+    pool.revision += 1;
 }
 
 fn to_y_up_box_lo(lo: float3, hi: float3) -> float3 { float3 { lo.x, lo.z, -hi.y } }
 fn to_y_up_box_hi(lo: float3, hi: float3) -> float3 { float3 { hi.x, hi.z, -lo.y } }
 
 var polled_frame: i64 = -1;
+// The gfx frame a view last drew in: its new image needs the screen drawn (gui/pacing).
+var drew_frame: i64 = -1;
 
 // Uploads what the workers finished, for about UPLOAD_BUDGET seconds a
 // frame (once a frame, however many views call it); true when meshes may
@@ -444,6 +557,7 @@ fn request_detail(slot: i64, size: u32) {
     j.key = t.key as! i64;
     j.tier = size;
     j.width = t.width;
+    j.native = pool.native;
     send_job(j);
 }
 
@@ -542,8 +656,8 @@ fn apply_detail(m: const TexMsg&) {
         return;
     }
     if got < m.size { t.ceiling = got; }
-    if got == t.size || m.rgba.len != 4 * (m.w as i64) * m.h { return; }
-    let tex, bytes = create_texture(m.rgba, m.w, m.h);
+    if got == t.size { return; }
+    let tex, bytes = upload_pixels(m.format, m.w, m.h, m.levels, m.data);
     if tex.id == 0 { return; }
     gfx::release(t.tex);
     pool.texture_bytes += bytes - t.bytes;
@@ -551,6 +665,7 @@ fn apply_detail(m: const TexMsg&) {
     t.tex = tex;
     t.bytes = bytes;
     t.size = got;
+    pool.revision += 1;
     if t.size > t.base { pool.detail_bytes += t.bytes; }
 }
 
@@ -576,6 +691,7 @@ fn ensure_target(v: View&, w: i64, h: i64) {
     v.resolve = gfx::render_target(w, h, gfx::RGBA8);
     v.w = w;
     v.h = h;
+    v.shown = Shown {};            // a new target holds no frame yet
 }
 
 fn v4(v: float3, w: f32) -> float4 { float4 { v.x, v.y, v.z, w } }
@@ -624,14 +740,26 @@ fn draw_water(v: View, f: Frame, a: Atmosphere) {
     gfx::draw(6);
 }
 
+// Which pipeline an opaque draw takes (draw_meshes), so that each level
+// switches pipelines a few times rather than at every other draw. Blended
+// draws all count as one, so they keep the order they blend in.
+fn pipeline_class(d: Draw) -> i64 {
+    if d.blend { return 0; }
+    return (if d.inst.id != 0 { 2 } else { 0 }) + (if d.cutout { 1 } else { 0 });
+}
+
 fn draw_less(a: Draw, b: Draw) -> bool {
     if a.view != b.view { return a.view < b.view; }
     if a.level != b.level { return a.level < b.level; }
+    if a.blend != b.blend { return b.blend; }
+    let ca = pipeline_class(a);
+    let cb = pipeline_class(b);
+    if ca != cb { return ca < cb; }
     if a.tex[0] != b.tex[0] { return a.tex[0] < b.tex[0]; }
     return a.tex[1] < b.tex[1];
 }
 
-struct Bound { pipeline: u32, tex: i64[7], flags: DrawUniforms, fresh: bool }
+struct Bound { pipeline: u32, tex: i64[7], flags: DrawUniforms, fresh: bool, vbuf: u32, ibuf: u32, inst: u32 }
 
 fn texture_of(slot: i64) -> gfx::Texture {
     if slot < 0 || slot >= pool.textures.len || pool.textures[slot].tex.id == 0 { return pipes.white; }
@@ -640,13 +768,16 @@ fn texture_of(slot: i64) -> gfx::Texture {
 
 // One pass over the view's draws: the opaque ones, or the blended ones.
 fn draw_meshes(v: View&, id: i64, f: Frame, vu: VertexUniforms, su: SceneUniforms, blended: bool) {
-    var b = Bound { pipeline: 0, tex: [-2; 7], flags: DrawUniforms { flags: int4 { -1, -1, -1, -1 }, layers: int4 { -1, 0, 0, 0 } }, fresh: true };
+    var b = Bound { pipeline: 0, tex: [-2; 7], flags: DrawUniforms { flags: int4 { -1, -1, -1, -1 }, layers: int4 { -1, 0, 0, 0 } },
+                    fresh: true, vbuf: 0, ibuf: 0, inst: 0 };
     let k = if blended { 1 } else { 0 };
     for d in pool.draws {
         if d.view != id || d.hidden || d.blend != blended { continue; }
         if !in_view(f.planes, f.eye, d.center, d.radius, d.small) { continue; }
         let instanced = d.inst.id != 0;
-        let p = if instanced { pipes.instanced[k] } else if v.wireframe { pipes.wire[k] } else { pipes.mesh[k] };
+        let solid = !blended && !d.cutout;
+        let p = if instanced { if solid { pipes.solid[1] } else { pipes.instanced[k] } }
+                else if v.wireframe { pipes.wire[k] } else if solid { pipes.solid[0] } else { pipes.mesh[k] };
         if p.id != b.pipeline {
             gfx::bind(p);
             gfx::uniforms(gfx::VERTEX, 0, vu);
@@ -670,17 +801,18 @@ fn draw_meshes(v: View&, id: i64, f: Frame, vu: VertexUniforms, su: SceneUniform
             b.flags = flags;
         }
         b.fresh = false;
-        gfx::bind_vertex_buffer(0, d.vbuf, 0);
-        if instanced { gfx::bind_vertex_buffer(1, d.inst, 0); }
-        gfx::bind_index_buffer(d.ibuf, d.index_size);
-        gfx::draw_indexed(d.count, d.instances, 0, 0, 0);
+        if d.vbuf.id != b.vbuf { gfx::bind_vertex_buffer(0, d.vbuf, 0); b.vbuf = d.vbuf.id; }
+        if instanced && d.inst.id != b.inst { gfx::bind_vertex_buffer(1, d.inst, 0); b.inst = d.inst.id; }
+        if d.ibuf.id != b.ibuf { gfx::bind_index_buffer(d.ibuf, d.index_size); b.ibuf = d.ibuf.id; }
+        gfx::draw_indexed(d.count, d.instances, d.first_index, d.base_vertex, d.first_instance);
         v.draws += 1;
         v.triangles += d.triangles;
     }
 }
 
-// Draws view `id` at w x h pixels into its resolve target.
-fn render_view(id: i64, w: i64, h: i64) {
+// Draws view `id` at w x h pixels into its resolve target; false when its
+// last frame still shows what it would draw.
+fn render_view(id: i64, w: i64, h: i64) -> bool {
     make_pipelines();
     if !pool.sorted {
         sort(pool.draws) { a, b => draw_less(a, b) };
@@ -695,21 +827,28 @@ fn render_view(id: i64, w: i64, h: i64) {
         update_detail(id, f.eye, now, f.eye != v.last_eye);
     }
     v.last_eye = f.eye;
+    if v.cam.streaming { report_eye(v, f); }
+    let shown = Shown { revision: pool.revision, w: w, h: h, cam: v.cam, world: world, time_of_day: v.time_of_day,
+                        show_water: v.show_water, wireframe: v.wireframe, show_textures: v.show_textures };
+    if shown == v.shown { return false; }
+    v.shown = shown;
+    drew_frame = gfx::frame_count();
     let a = atmosphere_at(v.time_of_day);
     var pass = gfx::PassDesc { depth: v.depth, color_value: float4 { 0.11, 0.11, 0.125, 1.0 } };
     pass.color[0] = v.color;
     pass.resolve[0] = v.resolve;
     gfx::begin_pass(pass);
-    if world { draw_sky(f, a); } else { draw_grid(v, f); }
+    if !world { draw_grid(v, f); }
     let vu = VertexUniforms { mvp: f.mvp, model: MODEL_Z_UP };
     let su = scene_uniforms(v, f, a);
     v.draws = 0;
     v.triangles = 0;
     draw_meshes(v, id, f, vu, su, false);
+    if world { draw_sky(f, a); }
     if world && v.show_water && (v.cam.streaming || v.cam.aerial) { draw_water(v, f, a); }
     draw_meshes(v, id, f, vu, su, true);
     gfx::end_pass();
-    if v.cam.streaming { report_eye(v, f); }
+    return true;
 }
 
 fn report_eye(v: View&, f: Frame) {
@@ -725,14 +864,23 @@ fn report_eye(v: View&, f: Frame) {
 
 fn format_mb(out: u8[>..]&, bytes: i64) { format(out, bytes >> 20); }
 
-// The stats line the original showed over the world, twice a second.
-fn update_stats(v: View&, now: f64, cpu_ms: f64) {
-    v.frame_ms = v.frame_ms * 0.9 + cpu_ms * 0.1;
+// The stats line the original showed over the world, twice a second; the
+// CPU time is that of the frames drawn. While the view shows the same
+// picture the line stays as it is, so an idle window has nothing new to
+// draw (gui/pacing).
+fn update_stats(v: View&, now: f64, cpu_ms: f64, drawn: bool) {
+    if drawn {
+        v.frame_ms = if v.frame_ms == 0.0 { cpu_ms } else { v.frame_ms * 0.9 + cpu_ms * 0.1 };
+        v.drew_since = true;
+    }
+    if v.stats_at == 0.0 { v.stats_at = now; }     // the first half second starts with the first frame
     v.frames += 1;
     if now - v.stats_at < 0.5 { return; }
     let fps = v.frames / max(1e-3, now - v.stats_at);
     v.stats_at = now;
     v.frames = 0;
+    if !v.drew_since && v.stats.len > 0 { return; }
+    v.drew_since = false;
     var s: u8[>..] = [];
     netfmt::fixed(s, v.frame_ms, 1);
     s.append(" ms CPU    ");

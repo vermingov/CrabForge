@@ -38,6 +38,8 @@ fn usage() {
           crabforge ttpf dump-all <gameRoot> <out>         Decode every store of the game
           crabforge shaders <shaders.rpf> [n] [--hlsl]     Shader cache summary or one shader's disassembly
           crabforge materials <gameRoot> <model>           Shader parameters and textures of a model
+          crabforge meshes <gameRoot> <model>              Vertex streams, uv mapping, colours and texture of each mesh
+          crabforge entities <gameRoot> <mapBlock> <radius>  Every placed entity near a map block, copies marked
 
         Program:
           crabforge version                                Show the CrabForge version
@@ -82,6 +84,11 @@ fn run(args: u8[:][:]) -> i32 {
         if c == "index" && n == 2 { return cmd_index(args[1]); }
         if c == "list" && n >= 2 { return cmd_list(args); }
         if c == "materials" && n == 3 { return cmd_materials(args[1], args[2]); }
+        if c == "meshes" && n == 3 { return cmd_meshes(args[1], args[2]); }
+        if c == "entities" && n == 4 {
+            let m, ok = metres(args[3]);
+            if ok { return cmd_entities(args[1], args[2], m); }
+        }
         if c == "shaders" && n >= 2 { return cmd_shaders(args); }
         if c == "ttpf" && n == 4 && args[1] == "dump-all" { return cmd_ttpf_dump_all(args[2], args[3]); }
         if c == "ttpf" && n >= 4 && args[1] == "dump" { return cmd_ttpf_dump(args); }

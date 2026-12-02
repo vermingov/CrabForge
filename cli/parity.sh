@@ -17,7 +17,8 @@
 #
 # Accepted differences, normalized before comparing:
 #   - "rageforge" / "RageForge" in the C# output read "crabforge" / "CrabForge"
-#   - the usage text's "Program:" section (version, update) is the port's own
+#   - the usage text's "Program:" section (version, update) and its "meshes" and
+#     "entities" lines are the port's own
 #   - the minutes in "N entries in X min"
 #   - shaders --coverage: rows tied on their count, which the C# orders by a
 #     per-process string hash
@@ -115,9 +116,10 @@ normalize_cs() {
     sed -e 's/rageforge/crabforge/g' -e 's/RageForge/CrabForge/g' "$@"
 }
 
-# Drops the port's "Program:" usage section and the time an index took.
+# Drops the port's "Program:" usage section, its "meshes" and "entities" lines and
+# the time an index took.
 normalize() {
-    sed -e '/^Program:$/,/^$/d' -e 's/ entries in [0-9.,]* min$/ entries in T min/' "$@"
+    sed -e '/^Program:$/,/^$/d' -e '/^ *crabforge \(meshes\|entities\) /d' -e 's/ entries in [0-9.,]* min$/ entries in T min/' "$@"
 }
 
 # The C# lists equal counts of unresolved instructions in the order of a

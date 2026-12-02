@@ -1,4 +1,4 @@
-// The format commands: info, ttpf list/dump/dump-all, shaders, materials.
+// The format commands: info, ttpf list/dump/dump-all, shaders, materials, meshes.
 
 import std;
 import os;
@@ -19,6 +19,7 @@ import core.ttpf.decoder;
 import core.imaging.png;
 import core.model.texture_catalog;
 import core.model.materials;
+import core.model.mesh_report;
 import core.shaders.ps09;
 import core.shaders.rdna2;
 import cli.text;
@@ -165,7 +166,9 @@ fn cmd_ttpf_dump_all(root: const u8[:], all_out: const u8[:]) -> i32 {
     return 0;
 }
 
-fn cmd_materials(root: const u8[:], name: const u8[:]) -> i32 {
+// A model resolved by name, loaded with the game's textures and described by
+// `DESCRIBE(r, catalog, text)`, which is printed.
+fn describe_model<DESCRIBE>(root: const u8[:], name: const u8[:]) -> i32 {
     var ix = index::Index { .. };
     index::load_cached(ix, root, index_dir());
     var row = -1;
@@ -183,9 +186,17 @@ fn cmd_materials(root: const u8[:], name: const u8[:]) -> i32 {
         return 1;
     }
     var text: u8[>..] = [];
-    model::describe_materials(carve::Res { sys: sys, gfx: gfx }, catalog, text);
+    DESCRIBE(carve::Res { sys: sys, gfx: gfx }, catalog, text);
     write_stdout(text);
     return 0;
+}
+
+fn cmd_materials(root: const u8[:], name: const u8[:]) -> i32 {
+    return describe_model(root, name) { r, catalog, text => model::describe_materials(r, catalog, text) };
+}
+
+fn cmd_meshes(root: const u8[:], name: const u8[:]) -> i32 {
+    return describe_model(root, name) { r, catalog, text => model::describe_meshes(r, catalog, text) };
 }
 
 fn is_unresolved(m: const u8[:]) -> bool {

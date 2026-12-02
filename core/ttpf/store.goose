@@ -9,6 +9,7 @@ import std;
 import os;
 import core.bytes;
 import core.zlib;
+import core.ttpf.format;
 import core.ttpf.texture;
 import core.ttpf.gfx10_layout;
 import core.ttpf.bcpack;
@@ -75,6 +76,22 @@ fn dotnet_binary_search(chunks: const Chunk[:], v: u64) -> i64 {
 // The message of the EndOfStreamException the C#'s ReadExact threw (its default one).
 fn end_of_stream() -> u8[>..] { str("Attempted to read past the end of the stream.") }
 
+// One chunk table entry. Its file offset has 26 bits (bcpack-rs, fitted to
+// real stores), but bits 24-25 can only be offset bits in a store past
+// 4 GiB: in a smaller one they stay flags, so zlib flagged 0x01 still
+// reads as before. The codec is bits 26-29 (0x20 zlib, 0x04-0x1c BCPack).
+fn chunk_entry(a: u32, b: u32, file_len: i64) -> Chunk {
+    let big = file_len > 4294967296;
+    let offset_mask: u32 = if big { 0x3ffffff } else { 0xffffff };
+    let flag_mask: u32 = if big { 0xfc } else { 0xff };
+    return Chunk {
+        file_offset: ((a & offset_mask) as u64) << 8,
+        virt_offset: 0x1000 + ((b & 0xfffff) as u64) * 0x4000 + ((a >> 30) as u64) * 0x1000,
+        flags: ((a >> 24) & flag_mask) as! u8,
+        tail_pad: b >> 20,
+    };
+}
+
 // Opens the store at `path` into `s`. Returns an error message, empty on success.
 fn open(path: const u8[:], s: TtpfStore&) -> u8[>..] {
     s.path.clear();
@@ -88,7 +105,7 @@ fn open(path: const u8[:], s: TtpfStore&) -> u8[>..] {
     if !read_exact(path, 0, 24, head) { return end_of_stream(); }
     if head[0..4] != "RDS5" { return str("Not an RDS5 (TTPF) store."); }
     let n = bytes::u32le(head, 4) as i64;
-    s.virt_size = bytes::u32le(head, 8);
+    s.virt_size = bytes::u32le(head, 8) | ((bytes::u32le(head, 12) & 0xff) as u64) << 32;
 
     var table: u8[>..] = [];
     if !read_exact(path, 24, 8 * n, table) { return end_of_stream(); }
@@ -96,12 +113,7 @@ fn open(path: const u8[:], s: TtpfStore&) -> u8[>..] {
         let a = bytes::u32le(table, 8 * i);
         let b = bytes::u32le(table, 8 * i + 4);
         if a == 0 && b == 0 { break; }
-        s.chunks.push(Chunk {
-            file_offset: ((a & 0xffffff) as u64) << 8,
-            virt_offset: 0x1000 + ((b & 0xfffff) as u64) * 0x4000 + ((a >> 30) as u64) * 0x1000,
-            flags: (a >> 24) as! u8,
-            tail_pad: b >> 20,
-        });
+        s.chunks.push(chunk_entry(a, b, s.file_len));
     }
 
     let eoff = (0x10 + 8 * n + 0xff) & ~0xff;
@@ -178,7 +190,7 @@ fn decode_bcpack(flags: u8, comp: const u8[:], length: u64, raw: u8[>..]&) -> bo
 fn read_virtual(s: const TtpfStore&, virt: u64, len: u64, out: u8[>..]&) -> u64, u8[>..] {
     if len > MAX_TEXTURE_BYTES { return 0, str("read of ", len, " bytes is too large."); }
     let base = out.len;
-    push_n(out, 0 as u8, len as i64);
+    push_zeros(out, len as i64);
     var skipped: u64 = 0;
     let end = virt + len;
     let file_len = s.file_len as u64;
@@ -229,7 +241,7 @@ fn read_virtual(s: const TtpfStore&, virt: u64, len: u64, out: u8[>..]&) -> u64,
             let from = (st - v0) as i64;
             let to = base + (st - virt) as i64;
             let n = (en - st) as i64;
-            out[to..to + n].copy_from(raw[from..from + n]);
+            out[to..to + n].move_from(raw[from..from + n]);
         }
     }
     return skipped, [];

@@ -247,16 +247,25 @@ fn wrap(f: ui::Font, t: const u8[:], w: f32) -> i64[>..] {
         loop {
             var end = nl;
             if ui::text_width(f, t[at..nl]) > w {
-                end = at;
-                var last_space = -1;
-                var i = at;
-                while i < nl {
-                    var j = i + 1;
+                // The first character that no longer fits, by bisection over
+                // the character ends (a longer prefix is never narrower):
+                // measuring every prefix made wrapping quadratic per line.
+                var ends_at: i64[>..] = [];
+                var j = at;
+                while j < nl {
+                    j++;
                     while j < nl && (t[j] & 0xc0) == 0x80 { j++; }
-                    if ui::text_width(f, t[at..j]) > w { break; }
-                    if t[i] == ' ' { last_space = j; }
-                    i = j;
+                    ends_at.push(j);
                 }
+                var lo = 0;
+                var hi = ends_at.len - 1;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if ui::text_width(f, t[at..ends_at[mid]]) > w { hi = mid; } else { lo = mid + 1; }
+                }
+                let i = if lo == 0 { at } else { ends_at[lo - 1] };
+                var last_space = -1;
+                for p in at..i { if t[p] == ' ' { last_space = p + 1; } }
                 end = if last_space > at { last_space } else { max(i, at + 1) };
             }
             ends.push(end);

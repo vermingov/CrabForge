@@ -404,7 +404,7 @@ fn is_model_job(job: const LoadJob&) -> bool {
 // when the game folder or its index changes. Jobs it finds queued behind a
 // newer load are dropped, as the C# cancelled them; exports never are.
 thread_fn model_worker() {
-    var catalog = model::TextureCatalog { .. };
+    var catalog = model::TextureCatalog { keep_blocks: true, .. };
     var catalog_root: u8[>..] = [];
     var catalog_generation: i64 = -1;
     var queued: LoadJob[>..] = [];

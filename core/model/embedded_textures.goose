@@ -36,15 +36,12 @@ fn decode_embedded(r: carve::Res, e: const EmbeddedTexture&, max_dim: u32, out: 
         let need = (ew as i64) * eh * bpe;
         var linear: u8[>..] = [];
         linear.append(alloc[..min(alloc.len, need)]);
-        push_n(linear, 0 as u8, need - linear.len);
+        ttpf::push_zeros(linear, need - linear.len);
         ttpf::to_rgba(fmt, linear, e.width, e.height, out);
         return e.width, e.height, 0, true;
     }
 
-    var layout, ok = ttpf::create(ttpf::Swizzle.S4K, ew, eh, e.mips, bpe);
-    if !ok || (alloc.len as u64) < layout.total {
-        layout, ok = ttpf::create(ttpf::Swizzle.S4K, ew, eh, 1, bpe);
-    }
+    let layout, ok = embedded_layout(e, alloc.len);
     if !ok { return 0, 0, 0, false; }
 
     var mip = 0;
@@ -57,6 +54,35 @@ fn decode_embedded(r: carve::Res, e: const EmbeddedTexture&, max_dim: u32, out: 
     ttpf::untile_slice(layout, alloc, mip, 0, lin);
     ttpf::to_rgba(fmt, lin, w, h, out);
     return w, h, mip as u32, true;
+}
+
+// A swizzled texture's layout: all its mips, or only the first when its
+// bytes are too few for them.
+fn embedded_layout(e: const EmbeddedTexture&, bytes: i64) -> ttpf::Gfx10Layout, bool {
+    let fmt = ttpf::from_dxgi(e.dxgi);
+    let bd = ttpf::block_dim(fmt);
+    let bpe = ttpf::bytes_per_elem(fmt);
+    let ew = (e.width + bd - 1) / bd;
+    let eh = (e.height + bd - 1) / bd;
+    var layout, ok = ttpf::create(ttpf::Swizzle.S4K, ew, eh, e.mips, bpe);
+    if !ok || (bytes as u64) < layout.total {
+        layout, ok = ttpf::create(ttpf::Swizzle.S4K, ew, eh, 1, bpe);
+    }
+    return layout, ok;
+}
+
+// decode_embedded; with `keep`, also the texture's own mips from the decoded
+// one down into `chain` (pass an empty one) where the GPU takes the format
+// (ttpf::chain_from), which stays empty otherwise.
+fn decode_embedded_blocks(r: carve::Res, e: const EmbeddedTexture&, max_dim: u32, keep: bool, out: u8[>..]&,
+                          chain: ttpf::MipChain&) -> u32, u32, u32, bool {
+    let w, h, mip, ok = decode_embedded(r, e, max_dim, out);
+    let fmt = ttpf::from_dxgi(e.dxgi);
+    if !ok || !keep || !e.swizzled || !ttpf::gpu_takes(fmt) { return w, h, mip, ok; }
+    let alloc = r.gfx[e.gfx_off..e.gfx_off + e.gfx_len];
+    let layout, laid = embedded_layout(e, alloc.len);
+    if laid { ttpf::chain_from(layout, fmt, e.width, e.height, alloc, mip, chain); }    // false leaves it empty
+    return w, h, mip, ok;
 }
 
 // Also used by texture_dictionary.goose, which imports this file.
