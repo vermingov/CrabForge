@@ -89,7 +89,7 @@ fn main() {
         radiosim::poll();
         // A frame that looks as the last one is left undrawn once the window
         // has been still a while, and gfx then waits for input (gui/pacing).
-        if pacing::wants_draw(pacer, ctx, gfx::time(), pacing::busy(s.started, gfx::time())) || drawn + 1 == frames {
+        if pacing::wants_draw(pacer, ctx, gfx::time(), pacing::busy_reason(s.started, gfx::time())) || drawn + 1 == frames {
             let bg = theme::pal.surface;
             gfx::begin_screen(float4 { bg.r / 255.0, bg.g / 255.0, bg.b / 255.0, 1.0 });
             gfx::end_pass();

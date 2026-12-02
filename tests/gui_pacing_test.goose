@@ -12,9 +12,12 @@ import gui.theme;
 import gui.dialogs.common;
 import gui.stores.changelog;
 import gui.app;
+import gui.game;
 import gui.pacing;
 import gui.audio.player;
 import gui.audio.meta_cache;
+import gui.update_ui;
+import gui.radio.sim;
 import gui.render.gpu;
 import gui.render.spin;
 import tests.check;
@@ -79,12 +82,16 @@ fn wrap_matches() {
     check::eq(differ, 0, "wrapping by bisection breaks every line where measuring each prefix did");
 }
 
-// One GUI frame as crabforge_gui.goose runs it; whether the pacer draws it at `now`.
+// One GUI frame as crabforge_gui.goose runs it, with its polls; whether
+// the pacer draws it at `now`.
 fn frame(s: app::State&, ctx: ui::Context, p: pacing::Pacer&, now: f64) -> bool {
     gfx::frame();
     app::input(ctx);
+    update_ui::poll();
     app::frame(s, ctx);
-    let draw = pacing::wants_draw(p, ctx, now, pacing::busy(s.started, gfx::time()));
+    audioplay::poll();
+    radiosim::poll();
+    let draw = pacing::wants_draw(p, ctx, now, pacing::busy_reason(s.started, gfx::time()));
     if draw {
         gfx::begin_screen(float4 { 0.1, 0.1, 0.1, 1.0 });
         gfx::end_pass();
@@ -93,34 +100,44 @@ fn frame(s: app::State&, ctx: ui::Context, p: pacing::Pacer&, now: f64) -> bool 
     return draw;
 }
 
+// A check that the window rests, saying what kept it drawing if it did not.
+fn rests(drawn: bool, p: pacing::Pacer, what: const u8[:]) { check::that(!drawn, str(what, " (kept drawing by: ", p.reason, ")")); }
+
 fn pacing_frames() {
     let ctx = ui::create_context(theme::fonts.text);
     defer ui::destroy(ctx);
     theme::apply(ctx, true);
     var s = app::State { started: true, .. };
     var p = pacing::Pacer {};
-    // gui_audio_test leaves its decode and scan marked as under way.
-    let was_loading = audioplay::loading;
-    let was_scanning = audioplay::scanning;
-    audioplay::loading = false;
-    audioplay::scanning = false;
-    defer { audioplay::loading = was_loading; audioplay::scanning = was_scanning; }
+    // Work earlier tests started (a decode, a store scan, an update check)
+    // finishes first, as it would in the GUI: up to about five seconds.
+    for i in 250 {
+        if pacing::busy_reason(s.started, gfx::time()).len == 0 { break; }
+        frame(s, ctx, p, 0.0);
+        sleep_ms(20);
+    }
+    let left = pacing::busy_reason(s.started, gfx::time());
+    check::that(left.len == 0, str("no work is left under way before the idle checks: ", left));
     let t = 1000.0;
     check::that(frame(s, ctx, p, t), "the first frame is drawn");
     for i in 3 { frame(s, ctx, p, t + 0.1); }
     check::that(frame(s, ctx, p, t + 0.5), "a still window is drawn for a while");
-    check::that(!frame(s, ctx, p, t + 0.5 + pacing::LINGER), "and then left undrawn");
-    check::that(!frame(s, ctx, p, t + 9.0), "for as long as nothing happens");
+    let drew1 = frame(s, ctx, p, t + 0.5 + pacing::LINGER);
+    rests(drew1, p, "and then left undrawn");
+    let drew2 = frame(s, ctx, p, t + 9.0);
+    rests(drew2, p, "for as long as nothing happens");
 
     gfx::inject_mouse(300.0, 300.0, 0, false);
     check::that(frame(s, ctx, p, t + 10.0), "the mouse moving draws it");
     check::that(frame(s, ctx, p, t + 10.5), "and the next frames too");
-    check::that(!frame(s, ctx, p, t + 12.0), "until it is still again");
+    let drew3 = frame(s, ctx, p, t + 12.0);
+    rests(drew3, p, "until it is still again");
 
     s.mode = app::MODE_WORLD;
     check::that(frame(s, ctx, p, t + 20.0), "another page is drawn");
     for i in 5 { frame(s, ctx, p, t + 20.1); }
-    check::that(!frame(s, ctx, p, t + 23.0), "the World page left alone is not");
+    let drew4 = frame(s, ctx, p, t + 23.0);
+    rests(drew4, p, "the World page left alone is not");
 
     render::backlog = true;
     render::polled_frame = gfx::frame_count();
@@ -129,10 +146,12 @@ fn pacing_frames() {
     check::that(!pacing::uploading(), "a backlog no view polls any more does not");
     render::backlog = false;
 
-    audioplay::playing = true;
-    check::that(frame(s, ctx, p, t + 30.0) && frame(s, ctx, p, t + 40.0), "playing audio keeps it drawing");
-    audioplay::playing = false;
-    check::that(!frame(s, ctx, p, t + 45.0), "stopped, it rests again");
+    // (audioplay::poll ends a "playing" with no voice, so indexing stands in for work here.)
+    game::busy = true;
+    check::that(frame(s, ctx, p, t + 30.0) && frame(s, ctx, p, t + 40.0), "an index being built keeps it drawing");
+    game::busy = false;
+    let drew5 = frame(s, ctx, p, t + 45.0);
+    rests(drew5, p, "done, it rests again");
 
     // Auto-rotate turns the World view by itself: every frame is drawn, in
     // real time, as long as it is on.

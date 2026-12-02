@@ -424,6 +424,7 @@ fn step_track(delta: i64) -> bool {
 fn close() {
     load_generation++;
     decode_due = -1.0;
+    loading = false;            // a decode closed half way never finishes (its result is dropped)
     cancel_running();
     stop();
     open = false;
