@@ -5,7 +5,13 @@ import std;
 import vec;
 import ui;
 import gui.render.camera;
+import gui.render.speed;
 namespace render;
+
+// Radians a pixel in First Person: with the mouse held by the view, and
+// with a drag where it could not be held (ModelViewport's 0.0025, 0.004).
+let LOCKED_LOOK: f32 = 0.0025;
+let DRAG_LOOK: f32 = 0.004;
 
 // What the view keeps between frames: a drag in progress, where it was
 // last, and whether the view has the keyboard.
@@ -14,12 +20,20 @@ struct PointerState {
     panning: bool = false,
     last: float2 = float2 { 0.0, 0.0 },
     focused: bool = false,
+    wheel_rest: f32 = 0.0,          // fractions of a notch toward the next speed step
+    // A control the page draws over the view: presses there are its own.
+    keep_out: ui::Rect = ui::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+}
+
+fn over_view(s: PointerState, r: ui::Rect, m: Pointer) -> bool {
+    inside(r, m.p) && !inside(s.keep_out, m.p) && m.in_window && !m.blocked
 }
 
 // One frame's mouse: where the pointer is (ui units), which buttons went
 // down (left, right, middle), whether one is held, whether a double click
-// came, the wheel's notches, and whether a window, dialog or menu drawn
-// above the view owns that point.
+// came, the wheel's notches, whether a window, dialog or menu drawn above
+// the view owns that point, and, for First Person, whether the view holds
+// the mouse and how far it moved (pixels).
 struct Pointer {
     p: float2,
     in_window: bool,
@@ -28,6 +42,8 @@ struct Pointer {
     double_click: bool,
     wheel: f32,
     blocked: bool,
+    locked: bool = false,
+    delta: float2 = float2 { 0.0, 0.0 },
 }
 
 // The keys that fly the camera, by gfx's names (ModelViewport's set).
@@ -53,9 +69,11 @@ fn inside(r: ui::Rect, p: float2) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.
 // A press over the view (at r) starts a drag and gives it the keyboard; a
 // press elsewhere, or on something above it, takes the keyboard away. The
 // wheel zooms and a double click resets over the view only. A drag that
-// began in the view goes on wherever the pointer goes.
-fn pointer_input(s: PointerState&, cam: Camera&, r: ui::Rect, m: Pointer) {
-    let over = inside(r, m.p) && m.in_window && !m.blocked;
+// began in the view goes on wherever the pointer goes. True when the view
+// asks to hold the mouse (First Person).
+fn pointer_input(s: PointerState&, cam: Camera&, r: ui::Rect, m: Pointer) -> bool {
+    if cam.first_person { return first_person_input(s, cam, r, m); }
+    let over = over_view(s, r, m);
     for pressed, b in m.pressed {
         if !pressed { continue; }
         s.focused = over;
@@ -77,4 +95,40 @@ fn pointer_input(s: PointerState&, cam: Camera&, r: ui::Rect, m: Pointer) {
             s.last = m.p;
         }
     }
+    return false;
+}
+
+// First Person: the mouse held by the view looks around. Until it is held,
+// a left press over the view asks for it and, should holding fail, a left
+// drag looks instead; no button pans or orbits. The wheel steps the speed.
+fn first_person_input(s: PointerState&, cam: Camera&, r: ui::Rect, m: Pointer) -> bool {
+    if m.locked {
+        s.dragging = false;
+        s.focused = true;
+        look(cam, m.delta.x, m.delta.y, LOCKED_LOOK);
+        if m.wheel != 0.0 { wheel_speed(s.wheel_rest, m.wheel); }
+        return false;
+    }
+    let over = over_view(s, r, m);
+    var lock = false;
+    for pressed, b in m.pressed {
+        if !pressed { continue; }
+        s.focused = over;
+        if over && b == 0 {
+            lock = true;
+            s.dragging = true;
+            s.panning = false;
+            s.last = m.p;
+        }
+    }
+    if over && m.wheel != 0.0 { wheel_speed(s.wheel_rest, m.wheel); }
+    if s.dragging {
+        if !m.down {
+            s.dragging = false;
+        } else {
+            look(cam, m.p.x - s.last.x, m.p.y - s.last.y, DRAG_LOOK);
+            s.last = m.p;
+        }
+    }
+    return lock;
 }

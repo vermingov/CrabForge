@@ -87,4 +87,4 @@ of file, a stream cut by the end of file, and a data area made entirely of rando
 
 `data/ttdb/*.ttpf` texture stores use a separate container, magic `RDS5` (`52 44 53 35`). They
 are parsed by `core/ttpf` (store layout, AMD Gfx10/RDNA2 detiling, BC1–BC7 and
-Xbox BCPack decoding) and decoded in memory for display.
+Xbox BCPack decoding for BC1 and BC7 chunks) and decoded in memory for display.

@@ -121,7 +121,7 @@ fn search_field(ctx: ui::Context, text: u8[..256]&, placeholder: const u8[:]) ->
 // others. One setting for every view.
 fn speed_combo(ctx: ui::Context) {
     var i = current_speed();
-    if theme::combo_box(ctx, SPEED_LABELS, i, "Movement speed for WASD; Shift goes 4 times faster, Ctrl 4 times slower") { set_speed(i); }
+    if theme::combo_box(ctx, SPEED_LABELS, i, "Movement speed for WASD; Shift goes 4 times faster, Ctrl 4 times slower; in First Person the wheel steps it") { set_speed(i); }
 }
 
 // The style a 3D page is drawn in: none of Nuklear's own padding or

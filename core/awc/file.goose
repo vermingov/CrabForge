@@ -9,11 +9,13 @@
 
 import std;
 import core.bytes;
+import core.hashing.joaat;
 namespace awc;
 
 let TAG_DATA: u8 = 0x55;
 let TAG_STREAM_FORMAT: u8 = 0x48;
 let TAG_FORMAT: u8 = 0x76;
+let TAG_MARKERS: u8 = 0xBD;
 
 let FEATURE_NONE: u8 = 0;
 let FEATURE_MULTICHANNEL: u8 = 1;
@@ -34,6 +36,24 @@ struct File {
     stream_ids: u32[],
     chunks: Chunk[],
 }
+
+// One 16-byte record of a 0xBD chunk. Radio songs put a cue name's hash in
+// raw_param (INTRO_START...) and its sample offset in value.
+struct Marker { name_hash: u32, time_seconds: f64, raw_param: u32, value: u32, flags: u32 }
+
+struct MarkerTrack { stream_index: i32, sample_rate: i32, duration_seconds: f64, markers: Marker[] }
+
+let MARKER_NAMES = [
+    "INTRO", "OUTRO", "DJ", "BEAT", "ROCKOUT", "FADE", "FADE_IN", "FADE_OUT",
+    "CROSSFADE", "TALKOVER", "TALK", "JINGLE", "IDENT", "AD", "NEWS", "WEATHER",
+    "MUSIC", "HOST", "TRACK", "SONG", "MARKER", "START", "END", "CUE",
+    "INTRO_START", "INTRO_END", "OUTRO_START", "OUTRO_END",
+    "DJ_START", "DJ_END", "FADE_START", "FADE_END", "MIX_START", "MIX_END",
+    "TRACK_START", "TRACK_END", "SONG_START", "SONG_END",
+    "LOOP_START", "LOOP_END", "BEAT_START", "BEAT_END",
+    "ROCKOUT_START", "ROCKOUT_END", "TALKOVER_START", "TALKOVER_END",
+    "CROSSFADE_START", "CROSSFADE_END",
+];
 
 struct StreamInfo { id: u32, payload_bytes: i64, seconds: f32, sample_rate: i32, channels: i32 }
 
@@ -62,6 +82,50 @@ fn multichannel(f: const File&) -> bool { (f.flags & 0x04) != 0 }
 fn stream_chunks(f: const File&, stream: i64) -> const Chunk[:] {
     let s = f.streams[stream];
     return f.chunks[s.first..s.first + s.count];
+}
+
+// The marker name whose joaat is `hash`, or "" (the C#'s null). No table:
+// the simulator calls this from a worker, which cannot read a global map.
+fn marker_name(hash: u32) -> const u8[:] {
+    for n in MARKER_NAMES { if hashing::joaat(n) == hash { return n; } }
+    return "";
+}
+
+fn known_name(m: Marker) -> const u8[:] { marker_name(m.name_hash) }
+fn param_name(m: Marker) -> const u8[:] { marker_name(m.raw_param) }
+
+// A 0xBD chunk: fixed 16-byte records of u32 name hash, f32 time (also read
+// as the raw u32 param), u32 value, u32 flags. A partial record is dropped.
+fn parse_markers(data: const u8[:], c: Chunk, out: Marker[>..]&) {
+    if c.tag != TAG_MARKERS || c.size < 16 || c.offset < 0 || c.offset + c.size > data.len { return; }
+    for i in c.size / 16 {
+        let at = c.offset + i * 16;
+        let raw_time = bytes::f32le(data, at + 4);
+        let time: f64 = if is_finite(raw_time) && raw_time >= 0.0 && raw_time <= 86400.0 { raw_time } else { 0.0 };
+        out.push(Marker { name_hash: bytes::u32le(data, at), time_seconds: time, raw_param: bytes::u32le(data, at + 4),
+                          value: bytes::u32le(data, at + 8), flags: bytes::u32le(data, at + 12) });
+    }
+}
+
+// ReadMarkerTracks: one track per stream that carries a 0xBD chunk, timed by
+// its own sample rate, else the file's first, else 48 kHz.
+fn read_marker_tracks(f: const File&, data: const u8[:]) -> MarkerTrack[>..] {
+    var result: MarkerTrack[>..] = [];
+    let infos = read_stream_infos(data);
+    var first_rate: i32 = 0;
+    for inf in infos { if first_rate <= 0 && inf.sample_rate > 0 { first_rate = inf.sample_rate; } }
+    var markers: Marker[>..] = [];
+    for i in f.streams.len {
+        markers.clear();
+        for c in f.stream_chunks(i) { if c.tag == TAG_MARKERS { parse_markers(data, c, markers); } }
+        if markers.len == 0 { continue; }
+        var rate: i32 = if i < infos.len { infos[i].sample_rate } else { 0 };
+        if rate <= 0 { rate = first_rate; }
+        if rate <= 0 { rate = 48000; }
+        let seconds: f64 = if i < infos.len { infos[i].seconds } else { 0.0 };
+        result.push(MarkerTrack { stream_index: i as i32, sample_rate: rate, duration_seconds: seconds, markers: copy(markers) });
+    }
+    return result;
 }
 
 fn has_magic(b: const u8[:]) -> bool { b.len >= 16 && b[..4] == "ADAT" }

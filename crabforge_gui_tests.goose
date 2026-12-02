@@ -6,21 +6,29 @@ import os;
 import tests.check;
 import gui.settings;
 import tests.gui_audio_test;
+import tests.gui_radio_sim_test;
 import tests.gui_click_test;
 import tests.gui_render_gpu_test;
 import tests.gui_viewer_keys_test;
 import tests.gui_peds_keys_test;
 import tests.gui_main_keys_test;
+import tests.gui_models_test;
+import tests.gui_view3d_test;
+import tests.gui_export_all_test;
 
 fn main() {
     // Settings files these tests write go to scratch, never to the user's profile.
     settings::base_override.append(check::tmp("crabforge_gui_tests_data"));
     make_dir(settings::base_override);
     test_gui_audio();
+    test_gui_radio_sim();
     test_gui_click();
     test_gui_render_gpu();
     test_gui_viewer_keys();
     test_gui_peds_keys();
     test_gui_main_keys();
+    test_gui_models();
+    test_gui_view3d();
+    test_gui_export_all();
     check::finish();
 }

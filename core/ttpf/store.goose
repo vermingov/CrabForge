@@ -2,7 +2,7 @@
 // onto compressed file chunks, and an ETPF index of the textures in it.
 //
 // Chunks are stored raw, zlib-compressed, or BCPack-encoded (the Xbox
-// hardware codec, decodable here only for BC1). The file is read on demand,
+// hardware codec, decodable here for BC1 and BC7). The file is read on demand,
 // one chunk at a time, so a store far larger than memory can be browsed.
 
 import std;
@@ -158,7 +158,18 @@ fn open(path: const u8[:], s: TtpfStore&) -> u8[>..] {
 
 fn is_packed(flags: u8) -> bool { (flags & 0x1c) != 0 }
 
-fn undecodable(flags: u8) -> bool { is_packed(flags) && (flags & 0x3f) != CODEC_BC1 }
+fn codec(flags: u8) -> i64 { flags & 0x3c }
+
+fn undecodable(flags: u8) -> bool { is_packed(flags) && codec(flags) != CODEC_BC1 && codec(flags) != CODEC_BC7 }
+
+// Decodes a BCPack chunk spanning `length` bytes of the virtual space into `raw`.
+fn decode_bcpack(flags: u8, comp: const u8[:], length: u64, raw: u8[>..]&) -> bool {
+    if codec(flags) == CODEC_BC1 {
+        let blocks = (length / 8) as! i64;
+        return blocks <= MAX_BCPACK_BLOCKS && decode_bc1(comp, blocks, raw);
+    }
+    return codec(flags) == CODEC_BC7 && decode_bc7(comp, length as! i64, raw);
+}
 
 // Reads `len` bytes of the virtual address space at `virt` into `out`
 // (zeros where nothing could be read). Returns the bytes left out because
@@ -196,8 +207,7 @@ fn read_virtual(s: const TtpfStore&, virt: u64, len: u64, out: u8[>..]&) -> u64,
 
         raw.clear();
         if is_packed(c.flags) {
-            let blocks = ((v1 - v0) / 8) as! i64;
-            if v1 == NO_END || blocks > MAX_BCPACK_BLOCKS || !decode_bc1(comp, blocks, raw) {
+            if v1 == NO_END || !decode_bcpack(c.flags, comp, v1 - v0, raw) {
                 skipped += overlap;
                 continue;
             }

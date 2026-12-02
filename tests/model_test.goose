@@ -394,6 +394,7 @@ fn test_catalog() {
     check::that(a != null, "model catalog finds a hash");
     if a { check::eq(a.width, 32, "model catalog entry width"); }
     check::that(model::catalog_find(c, 42) == null, "model catalog misses an unknown hash");
+    test_color_retry(c);
 
     var d = ttpf::DecodedTexture { .. };
     check::that(model::catalog_decode(c, HASH_A, d), "model catalog decodes");
@@ -471,6 +472,82 @@ fn test_catalog() {
     eq_text(model::write_glb(empty, path), "Nothing to export: no mesh has geometry.", "model empty glb refused");
 }
 
+// C# MaterialFallbackTests: four declared colour slots, none in a catalog.
+fn test_color_candidates() {
+    var sys = zeros(0x540);
+    let shader = 0x180;
+    let parameters = 0x200;
+    let slots = 0x280;
+    put64(sys, 0x100, sp(shader));
+    for c, i in "atem" { sys[shader + 4 + i] = c; }
+    put64(sys, shader + 0x10, sp(slots));
+    put64(sys, shader + 0x20, sp(parameters));
+    let names: u32[4] = [0xc8e8c282, 0x346394ea, 0x0df47048, 0x8e0d63ee];
+    let hashes: u64[4] = [0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444];
+    sys[parameters + 1] = 4;
+    for k in 4 {
+        put32(sys, parameters + 8 + 8 * k, names[k]);
+        put32(sys, parameters + 12 + 8 * k, (4 * k) as u32);
+        let texture = 0x300 + 0x40 * k;
+        put64(sys, slots + 8 * k, sp(texture));
+        put64(sys, texture + 0x10, 0x980);
+        let reference = 0x400 + 0x40 * k;
+        put64(sys, texture + 0x30, sp(reference));
+        put64(sys, reference + 8, hashes[k]);
+        put32(sys, reference + 0x10, 6);
+    }
+    let r = carve::Res { sys: sys, gfx: "" };
+    let geoms: model::Geometry[1] = [model::Geometry { vertex_buffer: 0, index_buffer: 0, record_off: 0x1000 }];
+    var s = model::MeshSet { .. };
+    var out: model::Material[>..] = [];
+    var cache = model::TextureCache { .. };
+    model::resolve_materials(r, geoms, null, -1, s, out, cache);
+    guard out.len == 1 else { check::that(false, "model one material per geometry"); return; }
+    let m = out[0];
+    check::eq(m.candidates_count, 4, "model every declared colour slot is a candidate");
+    var in_order = m.candidates_count == 4;
+    for k in min(m.candidates_count, 4) {
+        let c = cache.candidates[m.candidates_first + k];
+        in_order = in_order && c.has_hash && c.hash == hashes[k];
+    }
+    check::that(in_order, "model colour candidates in slot rank order");
+    check::that(m.has_stream_hash && m.stream_hash == hashes[0], "model first candidate picked without a catalog");
+    check::that(!m.fallback, "model diffuse pick is no fallback");
+}
+
+let HASH_C: u64 = 0x0123456789abcdef;   // 16x16 RGBA8 inside the fixture's BCPack chunk: never decodes
+
+// The diffuse slot names a texture that will not decode; the body slot's takes over.
+fn test_color_retry(c: const model::TextureCatalog&) {
+    var sys: u8[>..] = [];
+    var gfx: u8[>..] = [];
+    fixtures::synthetic_drawable(sys, gfx);
+    put64(sys, 0x800, sp(0xb00));
+    put64(sys, 0xb10, 0x980);
+    put64(sys, 0xb30, sp(0xb80));
+    put64(sys, 0xb88, HASH_C);
+    put32(sys, 0xb90, 6);
+    put32(sys, 0x490, 0x346394ea);          // BodyTex, code 4: slot 0x808
+    put64(sys, 0x808, sp(0xb40));
+    put64(sys, 0xb50, 0x980);
+    put64(sys, 0xb70, sp(0xba0));
+    put64(sys, 0xba8, HASH_A);
+    put32(sys, 0xbb0, 6);
+    let r = carve::Res { sys: sys, gfx: gfx };
+    var s = model::MeshSet { .. };
+    check::eq(model::extract_meshes(r, s, c), 1, "model retry drawable extracted");
+    guard s.meshes.len == 1 else { return; }
+    let m = s.meshes[0];
+    check::that(m.texture >= 0 && s.textures[m.texture].key == HASH_A, "model undecodable diffuse falls back to the body texture");
+    check::that(m.has_texture_hash && m.texture_hash == HASH_A, "model retry records the texture it took");
+    check::that(m.texture_fallback, "model retried texture marked as fallback");
+
+    var plain = model::MeshSet { .. };
+    model::extract_meshes(r, plain);
+    check::that(plain.meshes.len == 1 && plain.meshes[0].texture_hash == HASH_C && !plain.meshes[0].texture_fallback,
+                "model no retry without a catalog");
+}
+
 // Random damage to the synthetic drawable: nothing may abort.
 fn test_fuzz() {
     var x: u32 = 12345;
@@ -510,5 +587,6 @@ fn ::test_model() {
     model_test::test_number_text();
     model_test::test_bad_input();
     model_test::test_catalog();
+    model_test::test_color_candidates();
     model_test::test_fuzz();
 }

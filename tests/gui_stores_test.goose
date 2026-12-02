@@ -8,6 +8,7 @@ import gui.stores.favorites;
 import gui.stores.presets;
 import gui.stores.keys;
 import gui.stores.settings_stores;
+import gui.stores.column_layout;
 import gui.stores.hashnames;
 import gui.stores.tagpack;
 import gui.stores.changelog;
@@ -109,13 +110,45 @@ fn test_presets_and_keys() {
                 "keybinding round trip");
 }
 
+// columns.json as the C# 0.9.1 left it (the Explorer's keys only, a width
+// out of range) and as 0.9.2 writes it; Size to Fit's rule.
+fn test_column_layout() {
+    assert(write_file(str(DIR, "/columns.json"), "{\"ShowType\": false, \"TypeWidth\": 9000, \"SizeWidth\": 70.5, \"AudioShowGroup\": false}"));
+    stores::load_column_layout();
+    let ex = stores::column_tables[stores::COLS_EXPLORER];
+    check::that(!ex.cols[2].shown && ex.cols[3].shown && ex.cols[2].width == 800.0 && ex.cols[3].width == 70.5 && ex.cols[4].width == 180.0,
+                "columns read and clamped, missing keys default");
+    check::that(!stores::column_tables[stores::COLS_AUDIO].cols[1].shown, "another table's toggle read");
+    check::that(ex.cols[1].width == 340.0 && !ex.cols[1].hideable, "the Name column has its own width and cannot be hidden");
+    stores::column_tables[stores::COLS_RADIO_SONGS].cols[4].width = 222.0;
+    stores::column_tables[stores::COLS_FAVORITES].auto_fit = true;
+    stores::save_column_layout();
+    var text: u8[>..] = [];
+    assert(read_file(str(DIR, "/columns.json"), text));
+    fn has(key: const u8[:]) -> bool { find(text, key) >= 0 }
+    check::that(has("\"RadioSongArchiveWidth\": 222") && has("\"FavoritesAutoFit\": true") && has("\"ShowNumber\": true")
+                && !has("ModelsAutoFit") && !has("\"ShowName\""),
+                "columns written with the C#'s keys");
+    stores::reset_column_layout();
+    stores::load_column_layout();
+    check::that(stores::column_tables[stores::COLS_RADIO_SONGS].cols[4].width == 222.0 && stores::column_tables[stores::COLS_FAVORITES].auto_fit
+                && !stores::column_tables[stores::COLS_AUDIO].cols[1].shown, "columns round trip");
+    stores::reset_column_layout();
+    check::that(stores::column_tables[stores::COLS_AUDIO].cols[1].shown && stores::column_tables[stores::COLS_RADIO_SONGS].cols[4].width == 155.0,
+                "Reset Columns resets every table");
+    check::that(stores::table_width(stores::column_tables[stores::COLS_EXPLORER]) == 48.0 + 340.0 + 140.0 + 85.0 + 180.0, "the Explorer's rows reach 793 px");
+
+    // FitWidthToLongest: the wider of header + 22 and text + padding, rounded up, clamped.
+    let type_col = stores::column_tables[stores::COLS_EXPLORER].cols[2];
+    check::eq(stores::fit_width(type_col, 30.0, 100.2, true), 121.0, "fit: the longest cell and its 20 px");
+    check::eq(stores::fit_width(type_col, 30.0, 0.0, false), 52.0, "fit: the header and its 22 px when no cell has text");
+    check::eq(stores::fit_width(type_col, 30.0, 2000.0, true), 800.0, "fit: clamped to the column's bounds");
+    let name_col = stores::column_tables[stores::COLS_EXPLORER].cols[1];
+    check::eq(stores::fit_width(name_col, 30.0, 100.0, true), 154.0, "fit: a Name column leaves 54 px for its star and glyph");
+}
+
 fn test_small_stores() {
-    assert(write_file(str(DIR, "/columns.json"), "{\"ShowType\": false, \"TypeWidth\": 9000, \"SizeWidth\": 70.5}"));
-    var c = stores::load_columns();
-    check::that(!c.show_type && c.show_size && c.type_w == 500.0 && c.size_w == 70.5 && c.location_w == 180.0, "columns read and clamped");
-    c.location_w = 222.0;
-    stores::save_columns(c);
-    check::that(stores::load_columns().location_w == 222.0, "columns round trip");
+    test_column_layout();
 
     stores::load_visibility();
     check::that(stores::category_enabled("Vehicles") && stores::show_custom_names, "visibility defaults");

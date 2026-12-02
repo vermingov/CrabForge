@@ -54,6 +54,11 @@ fn segoe_on_windows() {
     check::that(theme::segoe.len > 0, str("it loads and its glyphs move: ", path));
     check::that(icons::FOLDER == "\xee\xa2\xb7", "the folder icon is the C#'s Segoe U+E8B7");
     check::that(icons::STAR == "\xee\x9c\xb5", "and the star U+E735");
+    check::that(icons::STAR_OUTLINE == "\xee\x9c\xb4", "the sidebar's outline star U+E734");
+    check::that(icons::MODELS == "\xee\x9e\xb8" && icons::MODELS_VEHICLES == "\xee\xa0\x84" && icons::MODELS_WEAPONS == "\xee\x9e\xa8"
+                && icons::MODELS_CHARACTERS == "\xee\x9d\xbb" && icons::MODELS_ANIMALS == "\xee\xa3\xbd"
+                && icons::MODELS_CLOTHING == "\xee\xa3\x94" && icons::MODELS_AIR_SEA == "\xee\x9c\x89",
+                "the Models tab and groups are GlyphFor's U+E7B8, E804, E7A8, E77B, E8FD, E8D4, E709");
     let folder, has_folder = ui::find_glyph(theme::fonts.text, 0xe8b7);
     check::that(has_folder && abs(folder.xadvance - 13.0) < 0.5, "the text font has it, 13 px wide (FontSize 13)");
     let star, has_star = ui::find_glyph(theme::fonts.text, 0xe735);

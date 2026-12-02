@@ -85,30 +85,6 @@ let STRIP_H: f32 = 37.0;
 // bottom edge. 28 px with the edge.
 let HEADER_H: f32 = 28.0;
 
-// A column header over a details list (the C#'s header Border): columns of
-// `widths` (right to left) docked right with Margin 6,6, the first name
-// with Margin 10,6, the whole 14 px short of the right edge. Its columns
-// are each 12 px wider than the rows', so the names sit left of the values
-// below them, as in the C#.
-fn column_header(ctx: ui::Context, r: ui::Rect, first: const u8[:], names: const u8[:][:], widths: const f32[:], right: const bool[:]) {
-    ui::fill_rect(ctx, r, 0.0, theme::pal.surface);
-    hline(ctx, r.x, r.y + r.h - 1.0, r.w);
-    let font = bold(ctx);
-    let top = r.y + 6.0;
-    var x = r.x + r.w - 14.0;
-    for wi, i in widths {
-        x -= wi + 6.0;
-        var s: u8[>..] = [];
-        fit(s, font, names[i], wi);
-        let tw = ui::text_width(font, s);
-        text_at(ctx, font, if right[i] { x + wi - tw } else { x }, top, s, theme::pal.text);
-        x -= 6.0;
-    }
-    var s: u8[>..] = [];
-    fit(s, font, first, max(0.0, x - r.x - 16.0));
-    text_at(ctx, font, r.x + 10.0, top, s, theme::pal.text);
-}
-
 // The text box (Fluent's TextBox, 24 px): the base colour's inverse at 40%
 // over its background, a 1 px border at 60%, the placeholder while it is
 // empty and not being typed in. True when the text changed.
@@ -561,28 +537,4 @@ fn group_row(ctx: ui::Context, glyph: const u8[:], name: const u8[:], count: i64
     cell_in(ctx, mono(ctx), r, r.x + r.w - cw, cw, c, theme::pal.subtle, true);
     if state == ui::WIDGET_VALID && gate::hovering(ctx, r) { theme::show_tip(ctx, tip); }
     return hit(ctx, state, r).clicked;
-}
-
-// Column x positions for widths listed right to left after a stretching
-// first column: xs[0] is the first column's left, xs[i] column i's.
-fn columns(r: ui::Rect, right_widths: const f32[:], xs: f32[:]) {
-    var x = r.x + r.w;
-    for wi, i in right_widths {
-        x -= wi;
-        xs[i + 1] = x;
-    }
-    xs[0] = r.x;
-}
-
-// The list's scrollbar and its gap: the header leaves it out, as the C#
-// header's right margin of 14 did, so header and rows line up.
-let SCROLLBAR_ROOM: f32 = 14.0;
-
-// The header strip over a details list; the rectangle returned is the
-// part over the rows.
-fn header_row(ctx: ui::Context) -> ui::Rect {
-    ui::layout_row_dynamic(ctx, ROW_H + 4.0, 1);
-    let state, r = ui::widget(ctx);
-    ui::stroke_line(ctx, r.x, r.y + r.h - 0.5, r.x + r.w, r.y + r.h - 0.5, 1.0, theme::pal.border);
-    return ui::rect(r.x, r.y, r.w - SCROLLBAR_ROOM, r.h);
 }

@@ -17,11 +17,11 @@ import gui.render.mesh_data;
 namespace gui_render_gpu_test;
 
 let SIZE = 128;
-let SCENE = 3;          // views no page uses
-let WIRE = 4;
-let BATCHED = 5;
-let INSTANCED = 6;
-let EMPTY = 7;
+let SCENE = 4;          // views no page uses
+let WIRE = 5;
+let BATCHED = 6;
+let INSTANCED = 7;
+let EMPTY = 8;
 
 // A cube of side 2 as one part, each corner moved by `basis` and `at`, its
 // normals by the basis's inverse transpose, as the scene batcher bakes them.

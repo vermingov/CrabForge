@@ -147,24 +147,6 @@ fn list_begin_rows(ctx: ui::Context, id: const u8[:], bounds: ui::Rect, count: i
     return ui::list_view_begin(ctx, id, if fits { ui::WINDOW_NO_SCROLLBAR } else { 0 }, row_h as! i64, count);
 }
 
-// The name column of a list row (Grid Margin 6,0, after the 3 px tag bar
-// when the row has a tag colour): the favorite star (FontSize 12, Margin
-// 0,0,6,0), the file glyph (13, Margin 0,0,7,0) and the name, cut before
-// the column at `end_x`.
-fn name_cell(ctx: ui::Context, r: ui::Rect, end_x: f32, tagged: bool, favorite: bool, name: const u8[:]) {
-    var x = r.x + 6.0 + (if tagged { 3.0 } else { 0.0 });
-    if favorite {
-        icon_at(ctx, x, STAR_W, r, icons::STAR, color_of(AMBER, 255));
-        x += STAR_W + 6.0;
-    }
-    icon_at(ctx, x, ICON_W, r, icons::FILE_AUDIO, theme::pal.file_glyph);
-    x += ICON_W + 7.0;
-    let font = ui::font(ctx);
-    var s: u8[>..] = [];
-    fit(s, font, name, end_x - 6.0 - x);
-    text_at(ctx, font, x, centred_top(r.y, r.h, font), s, theme::pal.text);
-}
-
 fn hit(ctx: ui::Context, state: i64, r: ui::Rect) -> RowHit {
     guard state == ui::WIDGET_VALID else { return RowHit { clicked: false, double: false, right: false }; }
     return RowHit {
@@ -196,11 +178,6 @@ fn scroll_into_view(ctx: ui::Context, id: const u8[:], area_h: f32, index: i64) 
     // Scroll offsets are whole units; the fraction of a pixel is dropped.
     if top < s.y { ui::group_set_scroll(ctx, id, 0, top as! i64); }
     else if top + pitch > s.y + view_h { ui::group_set_scroll(ctx, id, 0, max(0.0, top + pitch - view_h) as! i64); }
-}
-
-// A column header: SemiBold text on the surface.
-fn header_cell(ctx: ui::Context, r: ui::Rect, x: f32, w: f32, text: const u8[:], right: bool) {
-    cell_in(ctx, bold(ctx), r, x, w, text, theme::pal.text, right);
 }
 
 // One-line strip in the chrome color with a bottom border, for tool rows.

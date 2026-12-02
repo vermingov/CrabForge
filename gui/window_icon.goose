@@ -9,7 +9,7 @@ extern fn cf_set_app_metadata(name: const u8&, version: const u8&, id: const u8&
 extern fn cf_set_window_icon(rgba: const u8&, w: i32, h: i32) -> i32;
 
 let APP_ID = "io.github.crabport.CrabForge";
-// gui/logo.png scaled to 128 x 128 RGBA8 when the asset was made.
+// packaging/linux/crabforge.png (the C#'s rageforge-256.png) scaled to 128 x 128 RGBA8.
 let ICON = embed_file("icon_128.rgba");
 
 // Call before gfx::open.

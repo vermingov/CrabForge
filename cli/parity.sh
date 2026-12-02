@@ -25,7 +25,7 @@
 #     and exits 1: then only stdout is compared, and the case is listed with
 #     whether the port's message is the exception's
 #   - exported PNGs are compared by their pixels: the encoders compress
-#     differently. GLBs name their generator (the C# still says RageForge).
+#     differently. GLBs name their generator (the C# said RageForge before 0.9.4).
 #     Every other exported file must be byte-identical.
 
 set -u
@@ -87,7 +87,7 @@ for rel in sorted(set(a) | set(b)):
         continue
     x, y = open(a[rel], "rb").read(), open(b[rel], "rb").read()
     if rel.lower().endswith(".glb"):
-        # The C# still names itself in the glTF asset block; same length, so offsets hold.
+        # A C# before 0.9.4 names itself RageForge in the glTF asset block; same length, so offsets hold.
         x = x.replace(b'"generator":"RageForge"', b'"generator":"CrabForge"')
     if x == y:
         continue

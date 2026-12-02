@@ -179,6 +179,7 @@ var building = false;
 var close_after_end = false;
 
 fn close_viewer(ctx: ui::Context) {
+    render::set_first_person(render::views[render::VIEW_MODEL], false);
     shown = false;
     gen++;
     stop_viewer_audio();
@@ -368,19 +369,25 @@ fn fixed(out: u8[>..]&, v: f32, width: i64, decimals: i64) {
     out.append(s);
 }
 
-// DescribePlacement: the summary and the entity table, names from the index.
-fn describe_placement(p: const LoadedPlacement&) {
+// DescribePlacement's summary line; a block with rooms is an interior.
+fn placement_summary(out: u8[>..]&, entities: const world::MapEntity[:], rooms: i64, portals: i32, sets: i64) {
     ensure_lookup();
     var resolved = 0;
-    for e in p.entities { if lookup.models.contains(e.archetype) { resolved++; } }
+    for e in entities { if lookup.models.contains(e.archetype) { resolved++; } }
+    let interior = rooms > 0;
+    out.append(if interior { "Interior    " } else { "Map placement    " });
+    index::format_n0(out, entities.len);
+    out.append(" objects (");
+    index::format_n0(out, resolved);
+    out.append(" with a known model)");
+    if interior { format(out, "    ", rooms, " rooms    ", portals, " portals    ", sets, " entity sets"); }
+}
+
+// DescribePlacement: the summary and the entity table, names from the index.
+fn describe_placement(p: const LoadedPlacement&) {
     var summary: u8[>..] = [];
+    placement_summary(summary, p.entities, p.rooms.len, p.portals, p.sets.len);
     let interior = p.rooms.len > 0;
-    summary.append(if interior { "Interior    " } else { "Map placement    " });
-    index::format_n0(summary, p.entities.len);
-    summary.append(" objects (");
-    index::format_n0(summary, resolved);
-    summary.append(" with a known model)");
-    if interior { format(summary, "    ", p.rooms.len, " rooms    ", p.portals, " portals    ", p.sets.len, " entity sets"); }
     body.clear();
     format_replaced(body, summary, "    ", "\n");
     body.append("\n\n");
@@ -641,7 +648,17 @@ fn keys(ctx: ui::Context) {
 fn key_down(ctx: ui::Context, key: const u8[:], mods: i32, typing: bool) {
     let ctrl = (mods & gfx::MOD_CTRL) != 0;
     let plain = (mods & (gfx::MOD_CTRL | gfx::MOD_ALT | gfx::MOD_GUI)) == 0;
-    if key == "Escape" { close_viewer(ctx); return; }
+    let model_view .= render::views[render::VIEW_MODEL];
+    let first_person = mode == MODE_MODEL && model_view.cam.first_person;
+    if key == "Escape" {
+        if first_person { render::set_first_person(model_view, false); } else { close_viewer(ctx); }
+        return;
+    }
+    if key == "F" && (mods & (gfx::MOD_SHIFT | gfx::MOD_CTRL | gfx::MOD_ALT | gfx::MOD_GUI)) == 0 && !typing && mode == MODE_MODEL {
+        render::set_first_person(model_view, !first_person);
+        if !first_person { model_view.pointer.focused = true; }
+        return;
+    }
     if ctrl && key == "S" { begin_export(); return; }
     if ctrl && key == "D" && can_favorite() { edit_favorite(); return; }
     if (key == "F2" || (key == "R" && mods == 0 && !typing)) && can_favorite() {
@@ -655,6 +672,9 @@ fn key_down(ctx: ui::Context, key: const u8[:], mods: i32, typing: bool) {
             if mode == MODE_VIDEO { play_video_button(); return; }
             if mode == MODE_AUDIO { toggle_audio(); return; }
         }
+    }
+    // In First Person the bound keys fly the camera; the arrows below still step.
+    if plain && !first_person {
         let steps_files = mode == MODE_NONE || mode == MODE_MODEL || mode == MODE_VIDEO || mode == MODE_IMAGE;
         let prev_file = bound(stores::BIND_PREV_FILE, key);
         let next_file = bound(stores::BIND_NEXT_FILE, key);
@@ -1063,11 +1083,14 @@ fn mesh_panel_view(ctx: ui::Context, h: f32) {
 
 // The movement keys the viewer steps with in a model: its four bound
 // slots and the arrows. The C# window handled them before its viewport saw
-// them, so they step files and only the rest (Z, Q, E, C, Space) fly.
+// them, so they step files and only the rest (Z, Q, E, C, Space) fly. In
+// First Person only the arrows step, and WASD fly.
 fn model_taken_keys() -> u32 {
     var bits: u32 = 0;
-    for slot in [stores::BIND_PREV_FILE, stores::BIND_NEXT_FILE, stores::BIND_PREV_SUB, stores::BIND_NEXT_SUB] {
-        bits |= render::taken_bit(stores::binding_key(slot));
+    if !render::views[render::VIEW_MODEL].cam.first_person {
+        for slot in [stores::BIND_PREV_FILE, stores::BIND_NEXT_FILE, stores::BIND_PREV_SUB, stores::BIND_NEXT_SUB] {
+            bits |= render::taken_bit(stores::binding_key(slot));
+        }
     }
     for k in ["Up", "Down", "Left", "Right"] { bits |= render::taken_bit(k); }
     return bits;
@@ -1091,6 +1114,7 @@ fn model_view(ctx: ui::Context, w: f32, h: f32) {
     }
     ui::layout_row_push(ctx, w - left);
     render::views[render::VIEW_MODEL].taken_keys = model_taken_keys();
+    render::views[render::VIEW_MODEL].window_keys = true;
     let r = render::view_widget(ctx, render::VIEW_MODEL);
     ui::layout_row_end(ctx);
     if r.w > 0.0 {

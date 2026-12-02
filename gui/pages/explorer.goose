@@ -1,6 +1,6 @@
 // The Explorer page: the tree on the left (Expand / Collapse, a filter),
-// the file list on the right (extension chips, Find in List, sortable and
-// resizable Type / Size / Location columns, only the rows in view drawn),
+// the file list on the right (extension chips, Find in List, the sortable
+// and resizable columns of gui/columns.goose, only the rows in view drawn),
 // their context menus and keys. The toolbar row sits in the main window's
 // mode strip (toolbar below).
 
@@ -16,6 +16,8 @@ import gui.app_hooks;
 import gui.stores.textmap;
 import gui.stores.presets;
 import gui.stores.settings_stores;
+import gui.stores.column_layout;
+import gui.columns;
 import gui.dialogs.common;
 import gui.dialogs.presets;
 import gui.explorer.widgets;
@@ -25,17 +27,17 @@ import gui.explorer.rows;
 import gui.explorer.state;
 import gui.explorer.actions;
 import gui.explorer.gallery;
+import gui.explorer.export_all;
 import gui.viewer.viewer;
 import gui.viewer.video_pane;
 import gui.audio.rows;
 import gui.audio.player;
 import gui.audio.pane;
 import gui.audio.actions;
+import gui.preview.column;
 namespace explorer;
 
-let TREE_W: f32 = 290.0;
-// The preview column, as wide as the original opened it.
-let PANE_W: f32 = 340.0;
+let TREE_W: f32 = 260.0;
 let ROW_H: f32 = 22.0;
 let PANE_LIST = 0;
 let PANE_TREE = 1;
@@ -44,10 +46,6 @@ var focus_pane: i64 = 0;
 var focus_search = false;
 var focus_find = false;
 var last_find: u8[..256];
-// A column edge being dragged: 1 Type, 2 Size, 3 Location; the start.
-var drag_column: i64 = 0;
-var drag_x: f32 = 0.0;
-var drag_w: f64 = 0.0;
 var tree_scroll_to: i64 = -1;
 // The audio row the preview pane last showed: it stays while the pane is
 // open, whatever is selected (ShowAudioPreviewPane).
@@ -214,14 +212,18 @@ fn draw_chevron(ctx: ui::Context, cx: f32, cy: f32, open: bool, color: ui::Color
     }
 }
 
-let TREE_MENU = ["Add / Edit Note...", "Clear Note"];
+let TREE_MENU = ["Add / Edit Note...", "Clear Note", "Export All Audio from This Archive...", "Export All Textures from This Archive..."];
 
 // The tree's ContextMenu.
 fn tree_context_menu(ctx: ui::Context, area: ui::Rect) {
-    let size = float2 { theme::menu_w(theme::widest(TREE_MENU, true), 0.0, false, false), theme::menu_h(2.0 * theme::CONTEXT_ITEM_H) };
+    let size = float2 { theme::menu_w(theme::widest(TREE_MENU, true), 0.0, false, false),
+                        theme::menu_h(TREE_MENU.len * theme::CONTEXT_ITEM_H + theme::MENU_SEPARATOR_H) };
     if !theme::context_menu(ctx, size, area, false) { return; }
     if theme::menu_item(ctx, "Add / Edit Note...", "", false) { edit_note(tree_selected); }
     if theme::menu_item(ctx, "Clear Note", "", false) && tree_selected >= 0 { set_node_note(tree_selected, ""); }
+    theme::menu_separator(ctx);
+    if theme::menu_item(ctx, "Export All Audio from This Archive...", "", false) { exportall::export_all_audio(false); }
+    if theme::menu_item(ctx, "Export All Textures from This Archive...", "", false) { exportall::export_all_textures(); }
     theme::context_menu_end(ctx);
 }
 
@@ -229,138 +231,56 @@ fn tree_context_menu(ctx: ui::Context, area: ui::Rect) {
 
 // --- the list ---
 
-// Button.header: transparent, a 1 px RfBorder edge on its right, the label
-// 6 px in (right-aligned for Size), the sort mark two spaces after it.
-fn header_button(ctx: ui::Context, r: ui::Rect, label: const u8[:], column: i64, right: bool) {
-    let p = theme::press(ctx, r, drag_column == 0);
-    if p.down { ui::fill_rect(ctx, r, 0.0, theme::base(theme::BASE_MEDIUM_LOW)); }
-    else if p.over { ui::fill_rect(ctx, r, 0.0, theme::base(theme::LIST_LOW)); }
-    ui::fill_rect(ctx, ui::rect(r.x + r.w - 1.0, r.y, 1.0, r.h), 0.0, theme::pal.border);
-    let f = theme::fonts.text;
-    let sorted = sort_column == column;
-    let mark_w: f32 = if sorted { ui::text_width(f, "  ") + 7.0 } else { 0.0 };
-    let lw = ui::text_width(f, label);
-    let lx = if right { r.x + r.w - 1.0 - 6.0 - mark_w - lw } else { r.x + 6.0 };
-    text_in(ctx, ui::rect(lx, r.y, min(lw + 1.0, r.w - 12.0 - mark_w), r.h), label, f, theme::pal.text, false);
-    if sorted {
-        // U+25B4 / U+25BE: a small triangle up (ascending) or down.
-        let tx = lx + lw + ui::text_width(f, "  ");
-        let ty = r.y + r.h * 0.5;
-        if sort_desc { ui::fill_triangle(ctx, tx, ty - 2.0, tx + 7.0, ty - 2.0, tx + 3.5, ty + 2.5, theme::pal.text); }
-        else { ui::fill_triangle(ctx, tx, ty + 2.5, tx + 7.0, ty + 2.5, tx + 3.5, ty - 2.0, theme::pal.text); }
-    }
-    if p.click { sort_by(column); }
-}
-
-// A column's resize handle: 6 px wide, a 1 px RfBorder line in its middle
-// 4 px short of the header's top and bottom.
-fn resize_handle(ctx: ui::Context, x: f32, r: ui::Rect, column: i64, width: f64) {
-    let handle = ui::rect(x, r.y, 6.0, r.h);
-    ui::fill_rect(ctx, ui::rect(x + 2.0, r.y + 4.0, 1.0, r.h - 8.0), 0.0, theme::pal.border);
-    if gate::hovering(ctx, handle) {
-        gfx::set_cursor(gfx::CURSOR_EW_RESIZE);
-        if gate::pressed(ctx, ui::BUTTON_LEFT) {
-            drag_column = column;
-            drag_x = ui::input_mouse(ctx).pos.x;
-            drag_w = width;
-        }
-    }
-}
-
-// Column widths while a header edge is dragged: dragging left widens.
-fn drag_columns(ctx: ui::Context) {
-    if drag_column == 0 { return; }
-    if !ui::input_is_mouse_down(ctx, ui::BUTTON_LEFT) {
-        drag_column = 0;
-        gfx::set_cursor(gfx::CURSOR_DEFAULT);
-        save_columns();
-        return;
-    }
-    let w = drag_w - (ui::input_mouse(ctx).pos.x - drag_x);
-    match drag_column {
-        1 => { columns.type_w = stores::clamp_f(w, 60.0, 500.0); },
-        2 => { columns.size_w = stores::clamp_f(w, 55.0, 300.0); },
-        _ => { columns.location_w = stores::clamp_f(w, 70.0, 600.0); },
-    }
-}
-
-struct ColumnX { name_x: f32, type_x: f32, size_x: f32, loc_x: f32, right: f32 }
-
-// Where each column starts in a row `r` wide, right-docked as the DockPanel was.
-fn column_x(r: ui::Rect) -> ColumnX {
-    let right = r.x + r.w;
-    // The stored widths are f64 (columns.json); a pixel's fraction is of no use here.
-    let loc_x = right - (if columns.show_location { columns.location_w as! f32 } else { 0.0 });
-    let size_x = loc_x - (if columns.show_size { columns.size_w as! f32 } else { 0.0 });
-    let type_x = size_x - (if columns.show_type { columns.type_w as! f32 } else { 0.0 });
-    return ColumnX { name_x: r.x + 48.0, type_x: type_x, size_x: size_x, loc_x: loc_x, right: right };
-}
-
-// The header row: 26 high on the surface with a 1 px border under it, 14 px
-// short of the right edge (the C# kept room for a scroll bar there); "#"
-// right-aligned in its 48 px, the columns' handles and buttons.
+// The header row: 26 high on the surface with a 1 px border under it, the
+// columns of gui/columns.goose; Name, Type, Size and Location sort.
 fn draw_headers(ctx: ui::Context) {
     ui::layout_row_dynamic(ctx, 27.0, 1);
-    let state, r0 = ui::widget(ctx);
+    let state, r = ui::widget(ctx);
     if state == ui::WIDGET_INVALID { return; }
-    ui::fill_rect(ctx, ui::rect(r0.x, r0.y + 26.0, r0.w, 1.0), 0.0, theme::pal.border);
-    let r = ui::rect(r0.x, r0.y, r0.w - 14.0, 26.0);
-    let c = column_x(r);
-    text_in(ctx, ui::rect(r.x, r.y, 40.0, r.h), "#", theme::fonts.mono, theme::pal.subtle, true);
-    header_button(ctx, ui::rect(c.name_x, r.y, c.type_x - c.name_x, r.h), "Name", COL_NAME, false);
-    if columns.show_type {
-        resize_handle(ctx, c.type_x, r, 1, columns.type_w);
-        header_button(ctx, ui::rect(c.type_x + 6.0, r.y, c.size_x - c.type_x - 6.0, r.h), "Type", COL_TYPE, false);
-    }
-    if columns.show_size {
-        resize_handle(ctx, c.size_x, r, 2, columns.size_w);
-        header_button(ctx, ui::rect(c.size_x + 6.0, r.y, c.loc_x - c.size_x - 6.0, r.h), "Size", COL_SIZE, true);
-    }
-    if columns.show_location {
-        resize_handle(ctx, c.loc_x, r, 3, columns.location_w);
-        header_button(ctx, ui::rect(c.loc_x + 6.0, r.y, c.right - c.loc_x - 6.0, r.h), "Location", COL_LOCATION, false);
+    header_rect = r;
+    let k = cols::header(ctx, stores::COLS_EXPLORER, r, sort_column, sort_desc, rows.len, cell_text);
+    if k >= 0 { sort_by(k); }
+}
+
+// Where the header was drawn, for its menu after the list.
+var header_rect = ui::rect(0.0, 0.0, 0.0, 0.0);
+
+// Row `k`'s text in column `c`, for Size to Fit.
+fn cell_text(c: i64, k: i64, out: u8[>..]&) { row_text(c, rows[k], out); }
+
+// A row's text in column `c` (the C#'s RowItem bindings).
+fn row_text(c: i64, row: Row, out: u8[>..]&) {
+    match c {
+        0 => { if row.number > 0 { out.append(str(row.number)); } },
+        1 => { let t = row_tags(row); row_display(out, row, t); },
+        2 => { row_type(out, row); },
+        3 => { row_size_text(out, row); },
+        _ => { row_location(out, row); },
     }
 }
 
-// One list row (the C#'s DockPanel): the selection under the tag colour's
-// tint and 3 px bar, the number right-aligned in 48 px, the star, glyph and
-// name from 6 px after it, then the right-docked columns, 6 px in each.
+// One list row (RowItem's template): the selection under the tag colour's
+// tint, the columns left to right (the number right-aligned 8 px from its
+// edge in subtle mono; the star, glyph and name; Type, Size and Location),
+// and the tag's 3 px bar over the row's left edge.
 fn draw_row(ctx: ui::Context, r: ui::Rect, row: Row, is_selected: bool, hovered: bool) {
     let t = row_tags(row);
     theme::row_fill(ctx, r, is_selected, hovered, false);
-    var x0 = r.x;
-    if t.color.len > 0 {
-        ui::fill_rect(ctx, r, 0.0, hex_color(t.color, 0x2e));
-        ui::fill_rect(ctx, ui::rect(r.x, r.y, 3.0, r.h), 0.0, hex_color(t.color, 255));
-        x0 += 3.0;
+    if t.color.len > 0 { ui::fill_rect(ctx, r, 0.0, hex_color(t.color, 0x2e)); }
+    let id = stores::COLS_EXPLORER;
+    let xs = cols::lefts(id, r);
+    if cols::shown(id, 0) && row.number > 0 {
+        cols::padded_cell(ctx, cols::rect(id, 0, xs, r), 0.0, 8.0, str(row.number), theme::fonts.mono, theme::pal.subtle, true);
     }
-    let c = column_x(ui::rect(x0, r.y, r.x + r.w - x0, r.h));
-    if row.number > 0 { text_in(ctx, ui::rect(x0, r.y, 40.0, r.h), str(row.number), theme::fonts.mono, theme::pal.subtle, true); }
-    var x = c.name_x + 6.0;
-    if t.favorite {
-        theme::icon_at(ctx, x - 0.5, r, icons::STAR, ui::rgb_hex(STAR_COLOR));
-        x += 12.0 + 6.0;
-    }
-    theme::icon_at(ctx, x, r, row_glyph(row), theme::pal.file_glyph);
-    x += theme::ICON_BOX + 7.0;
     var name: u8[>..] = [];
     row_display(name, row, t);
-    text_in(ctx, ui::rect(x, r.y, c.type_x - x - 6.0, r.h), name, theme::fonts.text, theme::pal.text, false);
-    if columns.show_type {
+    cols::name_cell(ctx, cols::rect(id, 1, xs, r), t.favorite, 6.0, row_glyph(row), name, theme::pal.text);
+    for c in 2..5 {
         var s: u8[>..] = [];
-        row_type(s, row);
-        text_in(ctx, ui::rect(c.type_x + 6.0, r.y, c.size_x - c.type_x - 12.0, r.h), s, theme::fonts.text, theme::pal.subtle, false);
+        row_text(c, row, s);
+        cols::text_cell(ctx, id, c, xs, r, s, theme::pal.subtle);
     }
-    if columns.show_size {
-        var s: u8[>..] = [];
-        row_size_text(s, row);
-        text_in(ctx, ui::rect(c.size_x + 6.0, r.y, c.loc_x - c.size_x - 12.0, r.h), s, theme::fonts.text, theme::pal.subtle, true);
-    }
-    if columns.show_location {
-        var s: u8[>..] = [];
-        row_location(s, row);
-        text_in(ctx, ui::rect(c.loc_x + 6.0, r.y, c.right - c.loc_x - 12.0, r.h), s, theme::fonts.text, theme::pal.subtle, false);
-    }
+    if t.color.len > 0 { ui::fill_rect(ctx, ui::rect(r.x, r.y, 3.0, r.h), 0.0, hex_color(t.color, 255)); }
 }
 
 fn list_row(ctx: ui::Context, k: i64) {
@@ -368,7 +288,7 @@ fn list_row(ctx: ui::Context, k: i64) {
     if state == ui::WIDGET_INVALID { return; }
     let hovered = state == ui::WIDGET_VALID && gate::hovering(ctx, r);
     draw_row(ctx, r, rows[k], k < selected.len && selected[k], hovered);
-    if state != ui::WIDGET_VALID || drag_column != 0 { return; }
+    if state != ui::WIDGET_VALID || cols::dragging() { return; }
     if hovered && gate::pressed(ctx, ui::BUTTON_LEFT) {
         focus_pane = PANE_LIST;
         click_row(k, ctrl_down(), shift_down());
@@ -423,7 +343,7 @@ fn strip_h() -> f32 { if gallery { 59.0 } else { 35.0 } }
 // Find 8 after that; in the gallery, Size, its slider and Alpha at the right.
 fn draw_view_strip(ctx: ui::Context, w: f32) {
     let sh = strip_h();
-    let b = theme::space_row(ctx, 2.0 + sh, 7);
+    let b = theme::space_row(ctx, 2.0 + sh, 8);
     ui::fill_rect(ctx, ui::rect(b.x, b.y + 2.0, b.w, sh - 1.0), 0.0, theme::pal.chrome);
     ui::fill_rect(ctx, ui::rect(b.x, b.y + 1.0 + sh, b.w, 1.0), 0.0, theme::pal.border);
     // Its controls centred in the strip, under the room for the focus bar.
@@ -448,6 +368,13 @@ fn draw_view_strip(ctx: ui::Context, w: f32) {
     if theme::compact(ctx, "", "Find (Ctrl+G)", "Jump to matching files without hiding surrounding items (Ctrl+G, F3 / Shift+F3)", true) {
         open_find();
         focus_find = true;
+    }
+    x += fw + 8.0;
+    let ew = theme::button_w(theme::COMPACT, "", "Export All (Archive)");
+    ui::layout_space_push(ctx, ui::rect(x, y, ew, 26.0));
+    exportall::place_button(ui::widget_bounds(ctx));
+    if theme::compact(ctx, "", "Export All (Archive)", "Export all audio or textures from the selected archive", true) {
+        exportall::flyout_open = !exportall::flyout_open;
     }
     if gallery {
         let aw = theme::checkbox_w("Alpha");
@@ -511,7 +438,6 @@ fn draw_find_bar(ctx: ui::Context) {
 // The list column: the view strip (with the 2 px focus bar's room over it),
 // chips and find bar, then the header and rows (or the gallery).
 fn draw_list(ctx: ui::Context, w: f32, h: f32) {
-    drag_columns(ctx);
     draw_view_strip(ctx, w);
     draw_chips(ctx);
     draw_find_bar(ctx);
@@ -534,8 +460,10 @@ fn draw_list(ctx: ui::Context, w: f32, h: f32) {
         }
         theme::list_end(ctx);
     }
+    cols::hscroll(ctx, stores::COLS_EXPLORER, area);
     open_pending();
     list_context_menu(ctx, area);
+    cols::header_menu(ctx, stores::COLS_EXPLORER, header_rect, rows.len, cell_text);
 }
 
 // --- Set Color and Apply Preset (the Edit menu's and the list's submenus) ---
@@ -610,6 +538,7 @@ fn submenus(ctx: ui::Context) {
         preset_menu(ctx, sel);
         theme::flyout_end(ctx);
     }
+    exportall::frame(ctx);
 }
 
 let LIST_MENU = ["Open", "Reveal in Archive", "Extract to Folder...", "Batch Export Converted...", "Rename...", "Set Color", "Apply Preset",
@@ -754,14 +683,15 @@ fn preview_row() -> i64 {
 
 // --- the page ---
 
-// The C#'s ExplorerGrid: the 290 px tree pane, a 6 px splitter, the list,
-// and with audio or video selected another splitter and the 340 px pane.
+// The C#'s ExplorerGrid: the 260 px tree pane, a 6 px splitter, the list,
+// and with audio or video selected another splitter and the pane (360 px, resizable: gui/preview/column.goose).
 // Its panes sit flush: no padding or gaps.
 fn draw(ctx: ui::Context, w: f32, h: f32) {
     audioplay::actions_tick(ctx);
     let pane_row = preview_row();
     let with_pane = pane_row >= 0;
-    let list_w = max(200.0, w - TREE_W - 6.0 - (if with_pane { 6.0 + PANE_W } else { 0.0 }));
+    let pane_w = preview::audio_width;
+    let list_w = max(200.0, w - TREE_W - 6.0 - (if with_pane { preview::SPLITTER + pane_w } else { 0.0 }));
     var flat_style = ui::style(ctx);
     flat_style.window.spacing = float2 { 0.0, 0.0 };
     flat_style.window.group_padding = float2 { 0.0, 0.0 };
@@ -782,11 +712,11 @@ fn draw(ctx: ui::Context, w: f32, h: f32) {
         ui::group_end(ctx);
     }
     if with_pane {
-        splitter(ctx);
-        ui::layout_row_push(ctx, PANE_W);
+        preview::audio_splitter(ctx);
+        ui::layout_row_push(ctx, pane_w);
         ui::pop_style(ctx);
         if ui::group_begin(ctx, "explorer_preview_pane", ui::WINDOW_NO_SCROLLBAR) {
-            viewer::preview(ctx, pane_row, PANE_W - 8.0, h - 8.0);
+            viewer::preview(ctx, pane_row, pane_w - 8.0, h - 8.0);
             ui::group_end(ctx);
         }
         ui::push_style(ctx, flat_style);

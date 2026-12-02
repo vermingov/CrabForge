@@ -48,7 +48,10 @@ let NIGHT_HOUR: f64 = 23.0;
 let FILTERS = ["All", "Interiors", "Map"];
 let RADII = [700, 1500, 3000, 6000, 16000];
 let RADIUS_LABELS = ["700", "1500", "3000", "6000", "16000"];
-let HELP = "Left drag: look · Right drag: pan · Wheel: zoom · WASD/ZQSD: move · E/Space: up · C: down · Shift: faster · Ctrl: slower · Speed: move speed";
+let HELP = "Left drag: look · Right drag: pan · Wheel: zoom · WASD/ZQSD: move · E/Space: up · C: down · Shift: faster · Ctrl: slower · Speed: move speed · F: First Person";
+let FP_HELP = "FPS Mode · Click viewport for mouse look · WASD: move · Space: up · Ctrl: down · Shift: faster · Wheel: speed · Esc: release mouse · F: Orbit";
+let FP_LABEL = "First Person (F)";
+let FP_TIP = "Toggle First-Person fly camera (F) · WASD move · Space up · Ctrl down · Shift faster · Wheel speed · Esc release mouse";
 
 let V = render::VIEW_WORLD;
 
@@ -819,10 +822,28 @@ fn side(ctx: ui::Context, h: f32) {
     render::list_footer(ctx, list_info);
 }
 
+// The First Person toggle at the view's top right, 8 in. Its place is kept
+// out of the view's mouse, so a click on it neither looks nor holds the mouse.
+fn first_person_pill(ctx: ui::Context, r: ui::Rect) {
+    let v .= view();
+    let w = theme::button_w(theme::PILL, "", FP_LABEL);
+    let at = ui::rect(r.x + r.w - 8.0 - w, r.y + 8.0, w, theme::PILL.h);
+    v.pointer.keep_out = at;
+    ui::layout_space_begin(ctx, ui::STATIC, 0.0, 1);
+    let local = ui::layout_space_to_local(ctx, float2 { at.x, at.y });
+    ui::layout_space_push(ctx, ui::rect(local.x, local.y, at.w, at.h));
+    if theme::pill(ctx, "", FP_LABEL, v.cam.first_person, FP_TIP) {
+        render::set_first_person(v, !v.cam.first_person);
+        if v.cam.first_person { v.pointer.focused = true; }
+    }
+    ui::layout_space_end(ctx);
+}
+
 fn overlays(ctx: ui::Context, r: ui::Rect) {
     render::stats_box(ctx, r, render::views[V].stats);
     if is_loading() { render::busy_bar(ctx, r); }
-    render::info_bar(ctx, r, scene_info, HELP);
+    first_person_pill(ctx, r);
+    render::info_bar(ctx, r, scene_info, if view().cam.first_person { FP_HELP } else { HELP });
 }
 
 fn draw(ctx: ui::Context, w: f32, h: f32) {

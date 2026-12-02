@@ -10,11 +10,14 @@ import tools.probe.fields;
 import tools.probe.links;
 import tools.probe.models;
 import tools.probe.scene_stats;
+import tools.probe.radio;
 
 fn run(a: const u8[:][:]) -> i32 {
     let n = a.len;
     if n == 0 { return -1; }
     let c = a[0];
+    if c == "radio-export" && n == 3 { return probe::cmd_radio_export(a); }
+    if c == "awc-export" && n >= 5 { return probe::cmd_awc_export(a); }
     if c == "near-entities" && n == 5 { return probe::cmd_near_entities(a); }
     if c == "tier-diff" && n >= 2 { return probe::cmd_tier_diff(a); }
     if c == "lod-links4" && n == 2 { return probe::cmd_lod_links4(a); }

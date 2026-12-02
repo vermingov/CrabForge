@@ -1,7 +1,7 @@
-// The small stores: KeybindingsStore (keybindings.json), ColumnLayoutStore
-// (columns.json), tag visibility (tag-visibility.json), ToolPaths
-// (radvideo.txt and its dismissed prompt), the last folder and theme
-// (lastfolder.txt, theme.txt), and LegacyFiles.
+// The small stores: KeybindingsStore (keybindings.json), tag visibility
+// (tag-visibility.json), ToolPaths (radvideo.txt and its dismissed prompt),
+// the last folder and theme (lastfolder.txt, theme.txt), and LegacyFiles.
+// ColumnLayoutStore is gui/stores/column_layout.goose.
 
 import std;
 import json;
@@ -76,47 +76,6 @@ fn load_bindings() {
         }
     }
     bindings_version++;
-}
-
-// --- column layout ---
-
-struct Columns { show_type: bool, show_size: bool, show_location: bool, type_w: f64, size_w: f64, location_w: f64 }
-
-fn default_columns() -> Columns {
-    Columns { show_type: true, show_size: true, show_location: true, type_w: 160.0, size_w: 90.0, location_w: 180.0 }
-}
-
-fn clamp_f(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
-
-fn load_columns() -> Columns {
-    var c = default_columns();
-    var text: u8[>..] = [];
-    guard load_file("columns.json", text) else { return c; }
-    var doc: json::Node[>..] = [];
-    var decoded: u8[>..] = [];
-    let root, err = json::parse(text, doc, decoded);
-    guard root else { return c; }
-    c.show_type = json_bool(root, "ShowType", true);
-    c.show_size = json_bool(root, "ShowSize", true);
-    c.show_location = json_bool(root, "ShowLocation", true);
-    c.type_w = clamp_f(json_f64(root, "TypeWidth", 160.0), 60.0, 500.0);
-    c.size_w = clamp_f(json_f64(root, "SizeWidth", 90.0), 55.0, 300.0);
-    c.location_w = clamp_f(json_f64(root, "LocationWidth", 180.0), 70.0, 600.0);
-    return c;
-}
-
-fn save_columns(c: Columns) {
-    var out: u8[>..] = [];
-    out.push('{');
-    indent(out, 1); write_key(out, "ShowType"); json::format_bool(out, c.show_type); out.push(',');
-    indent(out, 1); write_key(out, "ShowSize"); json::format_bool(out, c.show_size); out.push(',');
-    indent(out, 1); write_key(out, "ShowLocation"); json::format_bool(out, c.show_location); out.push(',');
-    indent(out, 1); write_key(out, "TypeWidth"); json::format_number(out, c.type_w); out.push(',');
-    indent(out, 1); write_key(out, "SizeWidth"); json::format_number(out, c.size_w); out.push(',');
-    indent(out, 1); write_key(out, "LocationWidth"); json::format_number(out, c.location_w);
-    indent(out, 0);
-    out.push('}');
-    save_file("columns.json", out);
 }
 
 // --- tag visibility ---

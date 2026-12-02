@@ -108,6 +108,16 @@ var MIXES: const u8[:] = "\xee\x94\xa9";    // Radio's Mixes group
 var STEMS: const u8[:] = "\xee\x94\xa9";    // Audio's Multichannel / Stems group
 var SMALL_SFX: const u8[:] = "\xee\x81\xa1";    // Audio's Small Banks group
 var SHORT_SOUND: const u8[:] = "\xee\x8c\x9a";    // Audio's Single Short Sounds group
+var MODELS: const u8[:] = "\xee\x81\xa1";    // the Models tab and its All Models, Props and Other models groups
+var MODELS_VEHICLES: const u8[:] = "\xee\x87\x95";    // the Models groups (ModelsViewModel.GlyphFor)
+var MODELS_WEAPONS: const u8[:] = "\xee\x8a\xb4";
+var MODELS_CHARACTERS: const u8[:] = "\xee\x86\xa4";
+var MODELS_ANIMALS: const u8[:] = "\xee\x8e\x8d";
+var MODELS_CLOTHING: const u8[:] = "\xee\x87\x8a";
+var MODELS_AIR_SEA: const u8[:] = "\xee\x87\x9e";
+// The preview sidebar's star when the model is no favorite: Lucide has only
+// the outline star, so off Windows it is STAR, dimmed by its caller.
+var STAR_OUTLINE: const u8[:] = "\xee\x85\xb6";
 
 // The private-use range the Lucide glyphs fall in, for the font atlas; the
 // Segoe glyphs are U+E700..U+F8FF, which it does not meet.
@@ -118,6 +128,8 @@ let SEGOE_LAST: u32 = 0xf8ff;
 
 // Each icon as the C#'s Segoe codepoint for it (its axaml, view models and
 // AudioClassifier.Glyph); the icons it never drew stay Lucide's.
+var segoe_used = false;
+
 fn use_segoe() {
     FOLDER = "\xee\xa2\xb7";    // U+E8B7
     FOLDER_OPEN = "\xee\xa3\xb8";    // U+E8F8
@@ -176,4 +188,13 @@ fn use_segoe() {
     STEMS = "\xee\xa4\x8a";    // U+E90A
     SMALL_SFX = "\xee\xa2\xb7";    // U+E8B7
     SHORT_SOUND = "\xee\x9d\xa7";    // U+E767
+    MODELS = "\xee\x9e\xb8";    // U+E7B8
+    MODELS_VEHICLES = "\xee\xa0\x84";    // U+E804
+    MODELS_WEAPONS = "\xee\x9e\xa8";    // U+E7A8
+    MODELS_CHARACTERS = "\xee\x9d\xbb";    // U+E77B
+    MODELS_ANIMALS = "\xee\xa3\xbd";    // U+E8FD
+    MODELS_CLOTHING = "\xee\xa3\x94";    // U+E8D4
+    MODELS_AIR_SEA = "\xee\x9c\x89";    // U+E709
+    STAR_OUTLINE = "\xee\x9c\xb4";    // U+E734
+    segoe_used = true;
 }

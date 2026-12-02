@@ -12,6 +12,7 @@ import gui.game;
 import gui.stores.textmap;
 import gui.stores.favorites;
 import gui.stores.settings_stores;
+import gui.stores.column_layout;
 import gui.stores.hashnames;
 import gui.explorer.tree;
 import gui.explorer.textures;
@@ -50,7 +51,6 @@ var cur_row: i64 = -1;
 var anchor: i64 = -1;
 // Scroll the list to this row next frame; -1 for none.
 var scroll_to: i64 = -1;
-var columns = stores::default_columns();
 
 var seen_root: u8[>..];
 var seen_generation: i64 = -1;
@@ -72,7 +72,7 @@ fn has_index() -> bool { game::ix.entries.len > 0 }
 fn start() {
     if started { return; }
     started = true;
-    columns = stores::load_columns();
+    stores::load_column_layout();
 }
 
 // Rows wait for the Explorer to show when something changes while it does not.
@@ -376,9 +376,8 @@ fn build_index() {
     game::start_indexing();
 }
 
-fn save_columns() { stores::save_columns(columns); }
-
+// View > Columns > Reset Columns: every list's columns, not only these.
 fn reset_columns() {
-    columns = stores::default_columns();
-    save_columns();
+    stores::reset_column_layout();
+    stores::save_column_layout();
 }

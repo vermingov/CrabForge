@@ -48,7 +48,8 @@ jobs:
           fi
           mkdir -p dist/licenses
           for f in Goose-LICENSE.txt SDL-LICENSE.txt Nuklear-LICENSE.txt opus-COPYING.txt silicon-rans-LICENSE.txt \
-                   BCnEncoder-LICENSE-MIT.txt Inter-OFL-1.1.txt JetBrainsMono-OFL-1.1.txt Lucide-LICENSE.txt; do
+                   BCnEncoder-LICENSE-MIT.txt bcpack-rs-LICENSE-MIT.txt bcpack-rs-LICENSE-APACHE.txt \
+                   Inter-OFL-1.1.txt JetBrainsMono-OFL-1.1.txt Lucide-LICENSE.txt; do
             cp "licenses/$f" dist/licenses/
           done
       - name: The GUI opens no console (Windows)

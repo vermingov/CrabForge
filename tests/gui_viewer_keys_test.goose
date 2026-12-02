@@ -30,6 +30,7 @@ import gui.dialogs.common;
 import gui.dialogs.presets;
 import gui.viewer.loader;
 import gui.viewer.viewer;
+import gui.preview.sidebar;
 import gui.viewer.view_audio;
 import gui.viewer.view_video;
 import tests.check;
@@ -451,6 +452,36 @@ fn model_view_keys(s: app::State&, ctx: ui::Context) {
     check::eq(at_entry(), E_MODEL_A, "and keeps the file");
 }
 
+// First Person in the viewer (v0.10.0): F turns it on and gives the view
+// the keys, W then flies instead of stepping a file while the arrows still
+// step, and Escape leaves First Person before it closes the window.
+fn first_person_keys(s: app::State&, ctx: ui::Context) {
+    open_on(s, ctx, E_MODEL_B);
+    let v .= render::views[render::VIEW_MODEL];
+    tap(s, ctx, "F");
+    check::that(v.cam.first_person && v.pointer.focused, "F: First Person, the view has the keys");
+    check::that(!gfx::mouse_relative(), "the viewer's F holds no mouse until the view is clicked");
+    let eye = v.cam.fp_pos;
+    gfx::inject_key("W", true);
+    for i in 6 { frame(s, ctx); sleep_ms(10); }
+    gfx::inject_key("W", false);
+    settle(s, ctx);
+    check::eq(at_entry(), E_MODEL_B, "W keeps the file in First Person");
+    check::that(v.cam.fp_pos != eye, "and flies the eye");
+    tap(s, ctx, "Up");
+    settle(s, ctx);
+    check::eq(at_entry(), E_MODEL_A, "Up still steps back a file");
+    check::that(v.cam.first_person, "and First Person stays on");
+    tap(s, ctx, "Escape");
+    check::that(viewer::shown && !v.cam.first_person, "Escape leaves First Person and keeps the viewer open");
+    tap(s, ctx, "F");
+    check::that(v.cam.first_person, "F again");
+    tap(s, ctx, "F");
+    check::that(!v.cam.first_person, "and F once more turns it off");
+    tap(s, ctx, "Escape");
+    check::that(!viewer::shown, "Escape outside First Person closes the viewer");
+}
+
 // Rebinding: the new key steps, the old one no longer does; a C#
 // keybindings.json is read as the C# wrote it.
 fn rebound(s: app::State&, ctx: ui::Context) {
@@ -531,12 +562,15 @@ fn run() {
     mode_keys(s, ctx);
     repeats(s, ctx);
     model_view_keys(s, ctx);
+    first_person_keys(s, ctx);
     rebound(s, ctx);
     from_the_explorer(s, ctx);
     dialog_escape(s, ctx);
     // Leave no viewer open: the tests after this one need the main window's keys.
     viewer::close_viewer(ctx);
     viewer::shutdown();
+    // The sidebar's meshes go with this gfx session: the next test opens another.
+    preview::close();
 }
 
 fn ::test_gui_viewer_keys() { gui_viewer_keys_test::run(); }

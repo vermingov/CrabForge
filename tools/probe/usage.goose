@@ -7,6 +7,8 @@ fn usage() {
     print("""
         crabforge-probe - CrabForge reverse-engineering probes
 
+          crabforge-probe radio-export <root> <out.json>
+          crabforge-probe awc-export <root> <archive> <offset> <out.json>
           crabforge-probe entity-schema <root>
           crabforge-probe tint-check <root> <everyNthBlock> <models>
           crabforge-probe schema-dump <root> <block>

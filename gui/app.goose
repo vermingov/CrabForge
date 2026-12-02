@@ -20,6 +20,7 @@ import gui.stores.favorites;
 import gui.stores.presets;
 import gui.stores.changelog;
 import gui.stores.settings_stores;
+import gui.stores.column_layout;
 import gui.stores.hashnames;
 import gui.dialogs.common;
 import gui.dialogs.all;
@@ -39,20 +40,27 @@ import gui.pages.peds;
 import gui.pages.audio;
 import gui.pages.radio;
 import gui.pages.favorites;
+import gui.pages.models;
+import gui.preview.sidebar;
+import gui.preview.pane;
 import gui.main_keys;
+import gui.splash;
 namespace app;
 
 let MODE_EXPLORER = 0;
 let MODE_WORLD = 1;
 let MODE_PEDS = 2;
-let MODE_AUDIO = 3;
-let MODE_RADIO = 4;
-let MODE_FAVORITES = 5;
+let MODE_MODELS = 3;
+let MODE_AUDIO = 4;
+let MODE_RADIO = 5;
+let MODE_FAVORITES = 6;
 
-let MODE_LABELS = ["Explorer", "World", "Peds", "Audio", "Radio", "Favorites"];
+let MODE_LABELS = ["Explorer", "World", "Peds", "Models", "Audio", "Radio", "Favorites"];
 let MODE_TIPS = ["Browse files (Ctrl+1)", "Walk the map and interiors in 3D (Ctrl+2)",
-                 "Characters and animals assembled in 3D (Ctrl+3)", "Automatically grouped audio browser (Ctrl+4)",
-                 "Radio stations, banks, and tracks (Ctrl+5)", "Saved favorites (Ctrl+6)"];
+                 "Characters and animals assembled in 3D (Ctrl+3)",
+                 "Browse props, vehicles, weapons and other 3D models by category (Ctrl+4)",
+                 "Automatically grouped audio browser (Ctrl+5)", "Radio stations, banks, and tracks (Ctrl+6)",
+                 "Saved favorites (Ctrl+7)"];
 
 // The C#'s bars: the menu bar; the toolbar row (28 px controls between
 // 3 px paddings, then a 1 px border); the status bar (a 1 px border, then
@@ -66,6 +74,9 @@ root struct State {
     dark: bool = true,
     quit: bool = false,
     started: bool = false,
+    // The splash has been on screen for a frame, and start-up is still loading under it.
+    splash_shown: bool = false,
+    loading: bool = false,
 }
 
 fn mode_icon(m: i64) -> const u8[:] {
@@ -73,8 +84,9 @@ fn mode_icon(m: i64) -> const u8[:] {
         0 => icons::FOLDER,
         1 => icons::GLOBE,
         2 => icons::USERS,
-        3 => icons::HEADPHONES,
-        4 => icons::RADIO,
+        3 => icons::MODELS,
+        4 => icons::HEADPHONES,
+        5 => icons::RADIO,
         _ => icons::STAR,
     }
 }
@@ -135,12 +147,13 @@ fn edit_rows(s: State&) -> explorer::Row[>..] {
     }
     if s.mode == MODE_AUDIO { audioview::action_rows(out); return out; }
     if s.mode == MODE_RADIO { radioview::bank_action_rows(out); return out; }
+    if s.mode == MODE_MODELS { modelsview::action_rows(out); return out; }
     return explorer::selected_rows();
 }
 
 fn edit_row(s: State&, out: explorer::Row&) -> bool {
     if s.mode == MODE_FAVORITES { return favview::current(out); }
-    if s.mode == MODE_AUDIO || s.mode == MODE_RADIO {
+    if s.mode == MODE_AUDIO || s.mode == MODE_RADIO || s.mode == MODE_MODELS {
         let rows = edit_rows(s);
         if rows.len == 0 { return false; }
         out = rows[0];
@@ -156,7 +169,8 @@ fn modal_open() -> bool { dialogs::is_open() || viewer::rad_open }
 fn shortcuts(s: State&, ctx: ui::Context) {
     if modal_open() || viewer::is_open() || gate::keys_blocked() { return; }
     let typing = ui::wants_keyboard(ctx);
-    let tag_mode = s.mode == MODE_EXPLORER || s.mode == MODE_AUDIO || s.mode == MODE_RADIO || s.mode == MODE_FAVORITES;
+    let tag_mode = s.mode == MODE_EXPLORER || s.mode == MODE_MODELS || s.mode == MODE_AUDIO || s.mode == MODE_RADIO ||
+                   s.mode == MODE_FAVORITES;
     if !typing && tag_mode {
         for p in stores::presets {
             let kb = stores::parse_keybind(p.keybind);
@@ -168,9 +182,10 @@ fn shortcuts(s: State&, ctx: ui::Context) {
         }
     }
     if explorer::ctrl_down() {
-        let keys = ["1", "2", "3", "4", "5", "6"];
+        let keys = ["1", "2", "3", "4", "5", "6", "7"];
         for k, i in keys { if gfx::key_pressed(k) { s.mode = i; return; } }
         if gfx::key_pressed("O") { dialogs::pick_game_folder(false); return; }
+        if s.mode == MODE_MODELS && gfx::key_pressed("F") { modelsview::focus_search_box(); return; }
     }
     if s.mode == MODE_EXPLORER { explorer::keys(ctx, typing); }
     else if s.mode == MODE_FAVORITES { favview::keys(ctx, typing); }
@@ -375,21 +390,27 @@ fn menubar(s: State&, ctx: ui::Context) {
     ui::menubar_end(ctx);
 }
 
-let COLUMN_ITEMS = ["Type", "Size", "Location", "Reset Columns"];
+let COLUMN_ITEMS = ["Auto-fit Columns", "#", "Type", "Size", "Location", "Reset Columns"];
 let TAG_ITEMS = ["Show Custom Names", "Show Color Tags", "Enable All Categories", "Disable All Categories"];
 let TIME_NAMES = ["dawn", "day", "sunset", "night"];
 let TIME_LABELS = ["Dawn", "Day", "Sunset", "Night"];
 
 // The menu bar's submenus, after the main window (gui/menu.goose).
 fn submenus(s: State&, ctx: ui::Context) {
-    var size = float2 { theme::menu_w(theme::widest(COLUMN_ITEMS, false), 0.0, true, false), theme::menu_h(3.0 * TALL + SEP + ITEM) };
+    var size = float2 { theme::menu_w(theme::widest(COLUMN_ITEMS, false), 0.0, true, false), theme::menu_h(5.0 * TALL + 2.0 * SEP + ITEM) };
     if theme::flyout_begin(ctx, SUB_COLUMNS, size.x, size.y) {
-        let c = explorer::columns;
-        if theme::menu_check(ctx, "Type", c.show_type) { explorer::columns.show_type = !c.show_type; explorer::save_columns(); }
-        if theme::menu_check(ctx, "Size", c.show_size) { explorer::columns.show_size = !c.show_size; explorer::save_columns(); }
-        if theme::menu_check(ctx, "Location", c.show_location) {
-            explorer::columns.show_location = !c.show_location;
-            explorer::save_columns();
+        // The Explorer's table: its AutoFit flag is kept and saved, as the C#'s, and changes nothing shown.
+        let t = stores::column_tables[stores::COLS_EXPLORER];
+        if theme::menu_check(ctx, "Auto-fit Columns", t.auto_fit) {
+            stores::column_tables[stores::COLS_EXPLORER].auto_fit = !t.auto_fit;
+            stores::save_column_layout();
+        }
+        theme::menu_separator(ctx);
+        for c in t.n {
+            if t.cols[c].hideable && theme::menu_check(ctx, t.cols[c].label, t.cols[c].shown) {
+                stores::column_tables[stores::COLS_EXPLORER].cols[c].shown = !t.cols[c].shown;
+                stores::save_column_layout();
+            }
         }
         theme::menu_separator(ctx);
         if theme::menu_item(ctx, "Reset Columns", "", true) { explorer::reset_columns(); }
@@ -559,17 +580,47 @@ fn input_button(ctx: ui::Context, b: i64, x: i64, y: i64, down: bool, went_down:
     ui::input_button(ctx, b, x, y, down);
 }
 
+// App.OnFrameworkInitializationCompleted: the splash first, then start(),
+// which loads the index, and the splash stays until the tree and the
+// texture stores have loaded too. True while the splash is the frame.
+fn splash_frame(s: State&, ctx: ui::Context) -> bool {
+    if s.started && !s.loading { return false; }
+    if !s.started && s.splash_shown {
+        start(s);
+        s.loading = true;
+    }
+    if s.loading {
+        explorer::sync(false);
+        s.loading = explorer::tex_worker >= 0;
+        if !s.loading { return false; }
+    }
+    let px = gfx::screen_size();
+    let scale = ui::scale(ctx);
+    splash::draw(ctx, px.x / scale, px.y / scale);
+    s.splash_shown = true;
+    return true;
+}
+
+// The page as the 3D preview sidebar knows it (ShowModelPreviewPane's modes).
+fn preview_page(mode: i64) -> i64 {
+    if mode == MODE_EXPLORER { return preview::PAGE_EXPLORER; }
+    if mode == MODE_MODELS { return preview::PAGE_MODELS; }
+    if mode == MODE_FAVORITES { return preview::PAGE_FAVORITES; }
+    return preview::PAGE_OTHER;
+}
+
 // Draws one frame: the main window over the whole screen, then the viewer
 // and the dialog over it.
 fn frame(s: State&, ctx: ui::Context) {
     gate::begin_frame(ctx);
     theme::tips_frame();
     game::poll();
-    if !s.started { start(s); }
+    if splash_frame(s, ctx) { return; }
     shortcuts(s, ctx);
     explorer::sync(s.mode == MODE_EXPLORER);
     explorer::poll_actions();
     if explorer::want_mode >= 0 { s.mode = explorer::want_mode; explorer::want_mode = -1; }
+    preview::sync(preview_page(s.mode));
     let px = gfx::screen_size();
     let scale = ui::scale(ctx);
     let w = px.x / scale;
@@ -590,19 +641,33 @@ fn frame(s: State&, ctx: ui::Context) {
         menubar(s, ctx);
         toolbar_row(s, ctx, w);
         let page_h = max(1.0, h - MENU_H - TOOLBAR_H - STATUS_H);
-        ui::layout_row_dynamic(ctx, page_h, 1);
+        // The 3D preview sidebar, when it shows, is the page's right-hand column.
+        let page = preview_page(s.mode);
+        let side = if preview::shown(page) { preview::pane_width(w, h) } else { 0.0 };
+        let page_w = if side > 0.0 { max(1.0, w - side - preview::SPLITTER) } else { w };
+        if side > 0.0 {
+            ui::layout_row_begin(ctx, ui::STATIC, page_h, 3);
+            ui::layout_row_push(ctx, page_w);
+        } else {
+            ui::layout_row_dynamic(ctx, page_h, 1);
+        }
         if ui::group_begin(ctx, "page", ui::WINDOW_NO_SCROLLBAR) {
             ui::pop_style(ctx);
             match s.mode {
-                0 => explorer::draw(ctx, w, page_h),
-                1 => worldview::draw(ctx, w, page_h),
-                2 => pedsview::draw(ctx, w, page_h),
-                3 => audioview::draw(ctx, w, page_h),
-                4 => radioview::draw(ctx, w, page_h),
-                _ => favview::draw(ctx, w, page_h),
+                0 => explorer::draw(ctx, page_w, page_h),
+                1 => worldview::draw(ctx, page_w, page_h),
+                2 => pedsview::draw(ctx, page_w, page_h),
+                3 => modelsview::draw(ctx, page_w, page_h),
+                4 => audioview::draw(ctx, page_w, page_h),
+                5 => radioview::draw(ctx, page_w, page_h),
+                _ => favview::draw(ctx, page_w, page_h),
             }
             ui::push_style(ctx, flat);
             ui::group_end(ctx);
+        }
+        if side > 0.0 {
+            preview::column(ctx, page, side, page_h);
+            ui::layout_row_end(ctx);
         }
         status_bar(s, ctx, w);
         prompts();
@@ -618,4 +683,6 @@ fn frame(s: State&, ctx: ui::Context) {
     viewer::draw(ctx);
     // The dialog last, over the viewer too: it may be the viewer's.
     dialogs::draw(ctx, w, h);
+    // A First-Person view no longer drawn lets go of the mouse.
+    render::end_frame();
 }

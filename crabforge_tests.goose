@@ -8,6 +8,7 @@ import tests.netfmt_test;
 import tests.rpf9_test;
 import tests.carve_test;
 import tests.awc_test;
+import tests.radio_test;
 import tests.shaders_test;
 import tests.ttpf_test;
 import tests.world_test;
@@ -33,6 +34,7 @@ fn main() {
     test_rpf9();
     test_carve();
     test_awc();
+    test_radio();
     test_shaders();
     test_ttpf();
     test_world();

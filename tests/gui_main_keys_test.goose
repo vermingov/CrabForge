@@ -282,12 +282,17 @@ fn explorer_keys(s: app::State&, ctx: ui::Context) {
     tap(s, ctx, "A");
     check::that(!audioplay::pane_active && explorer::focus_pane == explorer::PANE_LIST, "explorer: A back out to the list");
 
+    // Another folder closes the preview pane (Navigate, since 0.9.2).
+    guard show_category(s, ctx, "Configs (XML/PSO)") else { return; }
+    check::that(!audioplay::is_open(), "explorer: another folder closes the preview pane");
+
     // The mouse: a press on a list row takes the keys back (List's
-    // PointerPressed), one in the pane gives them to it; the tree leaves them.
+    // PointerPressed), one in the pane gives them to it. The pane opened
+    // again on the AWC it showed, over the Configs rows.
+    audioplay::open_entry(game::ix.entries[E_ALPHA]);
+    decoded(s, ctx);
     tap(s, ctx, "D");
     check::that(audioplay::pane_active, "explorer: D, the pane's keys before the clicks");
-    guard show_category(s, ctx, "Configs (XML/PSO)") else { return; }
-    check::that(audioplay::pane_active && audioplay::is_open(), "explorer: the tree leaves the pane its keys");
     click_at(s, ctx, LIST_X, LIST_Y);
     check::that(current_ref() > E_VIDEO, "explorer: the click selects a row of the list");
     check::that(!audioplay::pane_active && explorer::focus_pane == explorer::PANE_LIST,

@@ -4,16 +4,18 @@
 // every block. The lanes share one input byte stream that a hardware
 // arbiter hands out at most FEED_PER_CLOCK bytes per clock, so the decode
 // has to replay that arbitration clock by clock to know which lane each
-// byte belongs to. Only the BC1 codec is understood; its lanes are
-// reassembled into ordinary BC1 blocks.
+// byte belongs to. The BC1 and BC7 codecs are understood; their lanes are
+// reassembled into ordinary BC1 and BC7 blocks.
 
 import std;
 import binary;
 import core.ttpf.bcpack_models;
 import core.ttpf.bcpack_bc1_tables;
+import core.ttpf.bcpack_bc7;
 namespace ttpf;
 
 let CODEC_BC1 = 0x04;
+let CODEC_BC7 = 0x1c;
 
 let LOWER: u32 = 1 << 24;
 let FEED_PER_CLOCK = 8;
@@ -307,6 +309,18 @@ fn decode_bc1(data: const u8[:], blocks: i64, out: u8[>..]&) -> bool {
     var lanes: u16[>..] = [];
     if !decode_bc1_lanes(data, blocks, lanes) { return false; }
     assemble_bc1(lanes, blocks, BC1_WINDOW, QUADRANT_BITS, out);
+    return true;
+}
+
+// Decodes a BCPack BC7 chunk covering `virtual_length` bytes, appending
+// 16 bytes per block to `out`.
+fn decode_bc7(data: const u8[:], virtual_length: i64, out: u8[>..]&) -> bool {
+    if virtual_length < 16 { return false; }
+    let blocks = virtual_length / 16;
+    if blocks > 1 << 20 { return false; }
+    var lanes: u16[>..] = [];
+    if !decode_lanes(data, BC7_ALPHABET_BITS, blocks * 2, lanes) { return false; }
+    assemble_bc7(lanes, blocks * 2, out);
     return true;
 }
 

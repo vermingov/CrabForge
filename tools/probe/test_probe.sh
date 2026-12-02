@@ -100,5 +100,27 @@ fails "has no field 0x00000033." field-rows "$g" "$hd_where" 0x33 8
 fails "is not a placement resource." scene-stats "$g" fix.rpf "${tower_where#fix.rpf@}"
 fails "No index for '$work/empty'." schema-dump "$work/empty" any_block
 
+# awc-export reads any file at an offset: a one-stream AWC with a BEAT marker.
+python3 -I - "$work/markers.awc" <<'PY'
+import struct, sys
+def joaat(s):
+    h = 0
+    for c in s.lower().encode():
+        h = (h + c) & 0xFFFFFFFF; h = (h + (h << 10)) & 0xFFFFFFFF; h ^= h >> 6
+    h = (h + (h << 3)) & 0xFFFFFFFF; h ^= h >> 11; return (h + (h << 15)) & 0xFFFFFFFF
+doff = 36
+head = b"ADAT" + struct.pack("<HHII", 0, 0xFF20, 1, doff) + struct.pack("<I", 2 << 29)
+head += struct.pack("<QQ", 0x76 << 56 | 10 << 28 | doff, 0xBD << 56 | 16 << 28 | doff + 10)
+fmt = struct.pack("<IIH", 48000, 0, 48000)
+marker = struct.pack("<IfII", joaat("BEAT"), 0.5, 0, 0)
+open(sys.argv[1], "wb").write(head + fmt + marker)
+PY
+expect "wrote $work/cues/out.json: 1 track(s), 1 marker(s)" awc-export "$work" markers.awc 0x0 "$work/cues/out.json"
+expect "  stream 0: 1.00s @ 48000 Hz, 1 marker(s)" awc-export "$work" markers.awc 0 "$work/cues/out.json"
+if grep -qF '"knownName": "BEAT"' "$work/cues/out.json"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL awc-export: no BEAT marker in the JSON"; fi
+expect "not an AWC at this offset" awc-export "$work" markers.awc 0x10 "$work/cues/out.json"
+fails "offset must be hex" awc-export "$work" markers.awc zz "$work/cues/out.json"
+expect "no indexed config with named pools found" radio-export "$g" "$work/radio.json"
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

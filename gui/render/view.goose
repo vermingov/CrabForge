@@ -12,6 +12,7 @@ import gui.render.mesh_data;
 import gui.render.gpu;
 import gui.render.speed;
 import gui.render.pointer;
+import gui.render.spin;
 import gui.gate;
 import core.model.mesh;
 namespace render;
@@ -30,9 +31,10 @@ fn held_keys(v: View) -> Keys {
     return keys;
 }
 
-fn pointer_now(scale: f32) -> Pointer {
+fn pointer_now(scale: f32, id: i64) -> Pointer {
     let px = gfx::mouse_pos();
     let p = float2 { px.x / scale, px.y / scale };
+    let locked = mouse_holder == id;
     var double_click = false;
     for e in gfx::events() {
         if e.kind == gfx::EVENT_MOUSE_BUTTON && e.down && e.clicks == 2 { double_click = true; }
@@ -44,16 +46,75 @@ fn pointer_now(scale: f32) -> Pointer {
         down: gfx::mouse_down(gfx::MOUSE_LEFT) || gfx::mouse_down(gfx::MOUSE_RIGHT) || gfx::mouse_down(gfx::MOUSE_MIDDLE),
         double_click: double_click,
         wheel: gfx::mouse_wheel(),
-        blocked: gate::blocked(p),
+        blocked: !locked && gate::blocked(p),
+        locked: locked,
+        delta: if locked { gfx::mouse_delta() } else { float2 { 0.0, 0.0 } },
     };
 }
 
-// Mouse and keys for the view whose image is at r (ui units).
-fn take_input(ctx: ui::Context, v: View&, r: ui::Rect, scale: f32, dt: f32) {
-    pointer_input(v.pointer, v.cam, r, pointer_now(scale));
-    if v.pointer.focused && !ui::wants_keyboard(ctx) && !gate::keys_blocked() && gfx::focused() {
-        apply_movement(v.cam, held_keys(v), dt, speed_scale());
+// The view holding the mouse for First Person, -1 for none, and whether it
+// was drawn this frame: a view no longer drawn (another page, the viewer
+// closed) lets go of it at the end of the frame.
+var mouse_holder: i64 = -1;
+var holder_seen = false;
+
+fn hold_mouse(id: i64) {
+    if gfx::set_mouse_relative(true) { mouse_holder = id; holder_seen = true; }
+}
+
+fn release_mouse() {
+    if mouse_holder < 0 { return; }
+    mouse_holder = -1;
+    gfx::set_mouse_relative(false);
+}
+
+// Once a frame after every view is drawn.
+fn end_frame() {
+    if mouse_holder >= 0 && !holder_seen { release_mouse(); }
+    holder_seen = false;
+}
+
+// First Person on or off in view `v`; off lets go of the mouse too.
+fn set_first_person(v: View&, on: bool) {
+    set_first_person(v.cam, on);
+    if !on && mouse_holder >= 0 && !views[mouse_holder].cam.first_person { release_mouse(); }
+}
+
+fn auto_rotate(v: View) -> bool { v.spin.on }
+fn set_auto_rotate(v: View&, on: bool) { set_spin(v.spin, on, gfx::time()); }
+
+// F and Escape over a view with the keyboard, as ModelViewport's OnKeyDown:
+// F toggles First Person and holds the mouse for it, Escape lets go of the
+// mouse (First Person stays).
+fn view_keys(v: View&, id: i64) {
+    if v.window_keys { return; }
+    for e in gfx::events() {
+        if e.kind != gfx::EVENT_KEY || !e.down { continue; }
+        let key = gfx::key_name(e.scancode);
+        if key == "Escape" && mouse_holder == id {
+            release_mouse();
+        } else if key == "F" && (e.mods & (gfx::MOD_SHIFT | gfx::MOD_CTRL | gfx::MOD_ALT | gfx::MOD_GUI)) == 0 {
+            set_first_person(v, !v.cam.first_person);
+            if v.cam.first_person { hold_mouse(id); }
+        }
     }
+}
+
+// Mouse and keys for view `id`, whose image is at r (ui units). True when
+// the user moved the camera this frame, which holds off auto-rotate.
+fn take_input(ctx: ui::Context, v: View&, id: i64, r: ui::Rect, scale: f32, dt: f32) -> bool {
+    let keys_free = !ui::wants_keyboard(ctx) && !gate::keys_blocked() && gfx::focused();
+    // A dialog or menu opened over the view needs the pointer back; gfx
+    // itself lets go of it when the window loses focus.
+    if mouse_holder == id && (!keys_free || !gfx::mouse_relative()) { release_mouse(); }
+    if mouse_holder == id { holder_seen = true; }
+    if pointer_input(v.pointer, v.cam, r, pointer_now(scale, id)) && keys_free { hold_mouse(id); }
+    var moved = false;
+    if v.pointer.focused && keys_free {
+        view_keys(v, id);
+        moved = apply_movement(v.cam, held_keys(v), dt, speed_scale());
+    }
+    return moved || v.pointer.dragging || v.cam.first_person;
 }
 
 // The view `id` in the next place of the current row: polled uploads,
@@ -67,7 +128,8 @@ fn view_widget(ctx: ui::Context, id: i64) -> ui::Rect {
     let dt = clamp(start - v.last_frame, 0.0, 0.1) as f32;
     v.last_frame = start;
     let scale = ui::scale(ctx);
-    take_input(ctx, v, r, scale, dt);
+    let interacting = take_input(ctx, v, id, r, scale, dt);
+    spin_step(v.spin, v.cam, start, dt, interacting);
     // Truncated, as the original's (int)(Bounds.Width * scale).
     let w = max(1, (r.w * scale) as! i64);
     let h = max(1, (r.h * scale) as! i64);

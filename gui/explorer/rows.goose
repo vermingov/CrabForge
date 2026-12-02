@@ -1,6 +1,6 @@
 // The Explorer's file list (RowItem, BuildRows, the extension chips): what
-// a node lists, filtered, sorted and capped at MAX_ROWS, and the text of
-// each row's columns, worked out only for the rows on screen.
+// a node lists, filtered, sorted and capped (MAX_ROWS, MAX_AUDIO_ROWS), and
+// the text of each row's columns, worked out only for the rows on screen.
 
 import std;
 import dictionary;
@@ -22,6 +22,8 @@ import gui.viewer.thumbs;
 namespace explorer;
 
 let MAX_ROWS = 50000;
+// Audio categories list more: a game has far more sound banks than other files.
+let MAX_AUDIO_ROWS = 200000;
 
 let RK_FOLDER = 0;
 let RK_ENTRY = 1;
@@ -377,10 +379,11 @@ fn build_rows(node: i64, filter: const u8[:], out: Row[>..]&) -> i64 {
         c = nodes[c].next;
     }
     sort_rows(out, sort_column, sort_desc);
-    let room = max(0, MAX_ROWS - out.len);
+    let n = nodes[node];
+    let cap = if n.category == world::ord(index::Category.Audio) { MAX_AUDIO_ROWS } else { MAX_ROWS };
+    let room = max(0, cap - out.len);
     let folders = out.len;
 
-    let n = nodes[node];
     if n.kind == NK_TEXTURE_STORE && n.store >= 0 {
         let s = tex_stores[n.store];
         var tex: Row[>..] = [];

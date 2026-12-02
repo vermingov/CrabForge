@@ -11,11 +11,12 @@ This is the Goose port of CrabForge, in development on the `goose-port` branch: 
 - **Explorer (`Ctrl+1`):** browse indexed resources by category, archive, texture store or favorites, with search and sortable columns.
 - **World (`Ctrl+2`):** fly over the map in 3D with native LOD hierarchy streaming (HD, LOD, SLOD1-3) up to 6 km, sky, time of day, fog and water.
 - **Peds (`Ctrl+3`):** assemble modular characters and animals in 3D with face textures and export them as `.glb`.
-- **Audio (`Ctrl+4`):** an automatically grouped audio browser.
-- **Radio (`Ctrl+5`):** radio stations, banks and tracks.
-- **Favorites (`Ctrl+6`):** search, filter by type, rename, open and organize starred assets.
-- **3D viewer:** textured models, orbit, pan and zoom, export to `.glb`.
-- **Textures (`.ttpf`):** AMD Gfx10/RDNA2 detiling, BC1 to BC7 and Xbox BCPack BC1, export to `.png`.
+- **Models (`Ctrl+4`):** props, vehicles, weapons, characters, animals, clothing and other 3D models by category, with a 3D preview sidebar and batch `.glb` export.
+- **Audio (`Ctrl+5`):** an automatically grouped audio browser.
+- **Radio (`Ctrl+6`):** radio stations, banks and tracks, and an offline radio simulator that mixes a station live or exports the mix to `.wav`.
+- **Favorites (`Ctrl+7`):** search, filter by type, rename, open and organize starred assets.
+- **3D viewer:** textured models, orbit, pan and zoom, a first-person fly camera (`F`), export to `.glb`.
+- **Textures (`.ttpf`):** AMD Gfx10/RDNA2 detiling, BC1 to BC7 and Xbox BCPack BC1 and BC7, export to `.png`.
 - **Audio (`AWC`, Opus):** playback with live volume and mute, export to `.wav`.
 - **Video (Bink 2):** header inspection, in-app playback and export to `.mp4`, `.mov` or raw `.bk2` (see the external tools below).
 - **Shaders:** RDNA2 pipeline cache disassembly (GFX10.3 ISA and pseudo-HLSL).
@@ -101,7 +102,7 @@ CrabForge is the work of several people, in this order:
 
 - **[nullbrik](https://github.com/nullbrik)**, [nullbrik/RageForge](https://github.com/nullbrik/RageForge) (`v0.7.271126`): the original RageForge. RPF9 carving and TTPF decoding, the 3D World streaming viewer, the 3D Peds assembler, Xbox BCPack BC1 support, the RDNA2 shader disassembler, the unit test suite and the update check.
 - **[zsy-miao](https://github.com/zsy-miao)**, [zsy-miao/RageForge](https://github.com/zsy-miao/RageForge) (`v0.4.1`): the restored export and extraction layer. PNG writer, glTF (`.glb`) export, scene export, WAV writing, raw and batch texture export, and the CLI export commands.
-- **[SKBwastaken](https://github.com/SKBwastaken)** and **[akitm](https://github.com/akitm)**, [Crab-Port/CrabForge](https://github.com/Crab-Port/CrabForge) (formerly SKBwastaken/RageForge), up to `v0.9.1`: CrabForge itself. The in-app Bink 2 player and video export, volume and mute, viewer navigation, image zoom, Peds export, favorites and archive notes, the gallery, presets and tag packs, the Audio and Radio tabs, the updater, and the CrabForge name and crab icon.
+- **[SKBwastaken](https://github.com/SKBwastaken)** and **[akitm](https://github.com/akitm)**, [Crab-Port/CrabForge](https://github.com/Crab-Port/CrabForge) (formerly SKBwastaken/RageForge), up to `v0.10.0`: CrabForge itself. The in-app Bink 2 player and video export, volume and mute, viewer navigation, image zoom, Peds export, favorites and archive notes, the gallery, presets and tag packs, the Audio, Radio and Models tabs, the radio simulator, the 3D preview sidebar, the updater, and the CrabForge name and crab icon.
 - **[Dvckie](https://github.com/Dvckie)**: the idea for the gallery view.
 - **[vermingov](https://github.com/vermingov)**: the Goose edition, `1.0.0` onwards.
 
@@ -113,6 +114,7 @@ Built with:
 - **[Opus](https://opus-codec.org/)** (Xiph.Org Foundation and contributors): AWC audio decoding.
 - **[BCnEncoder.NET](https://github.com/Nominom/BCnEncoder.NET)** by Nomi Lakkala: the BC1 to BC7 and BC6H decoders are ported from it.
 - **[silicon-rans](https://github.com/microsoft/silicon-rans)** (Microsoft): the BCPack rANS model tables.
+- **[bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs)** by Ahmet Dedeler: the clean-room BCPack BC7 block rebuild and its tables.
 - **[Inter](https://rsms.me/inter/)** (The Inter Project Authors), **[JetBrains Mono](https://www.jetbrains.com/lp/mono/)** (JetBrains) and **[Lucide](https://lucide.dev/)** icons: the fonts and glyphs.
 
 Used when installed, never bundled: RAD Video Tools (Epic Games Tools) for Bink playback, FFmpeg for video encoding, and Wine to run RAD Video Tools on Linux. Licence texts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the C# edition's own dependencies are credited on the `legacy` branch.

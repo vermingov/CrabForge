@@ -22,9 +22,12 @@ import gui.explorer.tree;
 import gui.explorer.state;
 import gui.explorer.rows;
 import gui.viewer.viewer;
+import gui.preview.sidebar;
 import gui.radio.model;
 import gui.pages.favorites;
 import gui.audio.pane;
+import gui.stores.column_layout;
+import gui.columns;
 import tests.check;
 namespace gui_click_test;
 
@@ -131,8 +134,13 @@ fn close_button(ctx: ui::Context) -> float2 {
     return float2 { r.x + r.w - b - hs.padding.x - bw * 0.5, r.y + b + head * 0.5 };
 }
 
-// The Favorites mode button of the mode strip, a Nuklear widget of the main window.
-let FAV_X: f32 = 430.0;
+// The middle of the Favorites mode button of the mode strip, a Nuklear
+// widget of the main window: the tabs from 4 px in, 2 apart.
+fn fav_x() -> f32 {
+    var x: f32 = 4.0;
+    for i in app::MODE_FAVORITES { x += theme::button_w(theme::MODE, app::mode_icon(i), app::MODE_LABELS[i]) + 2.0; }
+    return x + 0.5 * theme::button_w(theme::MODE, app::mode_icon(app::MODE_FAVORITES), app::MODE_LABELS[app::MODE_FAVORITES]);
+}
 let FAV_Y: f32 = 49.0;
 
 // The middle of the list's first row and of the tree's; the rows below
@@ -147,7 +155,7 @@ fn tree_y(ctx: ui::Context, k: i64) -> f32 { TREE_Y0 + k * explorer::row_pitch(c
 
 // The combo boxes that have a tooltip: Audio's sort, Radio's bank sort and
 // its playlist filter.
-let AUDIO_SORT_X: f32 = 960.0;
+let AUDIO_SORT_X: f32 = 825.0;
 let AUDIO_SORT_Y: f32 = 78.0;
 let RADIO_SORT_X: f32 = 1000.0;
 let RADIO_SORT_Y: f32 = 78.0;
@@ -167,8 +175,10 @@ let SETTINGS_Y: f32 = 16.0;
 let KEYBINDINGS_X: f32 = 240.0;
 let KEYBINDINGS_Y: f32 = 48.0;
 
-// The edge between the list's Name and Type headers.
-let TYPE_EDGE_X: f32 = 958.0;
+// The divider at the Type header's right edge: the list starts after the
+// 260 px tree and its 6 px splitter; #, Name and Type are 48, 340 and 140.
+let TYPE_EDGE_X: f32 = 791.0;
+let TYPE_HEADER_X: f32 = 700.0;
 let HEADER_Y: f32 = 107.0;
 
 // Before Props in the Categories list, one entry each.
@@ -241,23 +251,75 @@ fn quick_nuklear_clicks(s: app::State&, ctx: ui::Context) {
     frames(s, ctx, 2);
 }
 
+fn type_width() -> f64 { stores::column_tables[stores::COLS_EXPLORER].cols[2].width }
+
 // A held drag is untouched by the held-over releases: the Type column's
-// edge, dragged 40 left over four frames, widens the column by 40.
+// divider, dragged 40 right over four frames, widens the column by 40.
 fn held_drag(s: app::State&, ctx: ui::Context) {
     explorer::reset_columns();
-    let before = explorer::columns.type_w;
+    let before = type_width();
+    let sort = explorer::sort_column;
+    let desc = explorer::sort_desc;
     gfx::inject_mouse(TYPE_EDGE_X, HEADER_Y, 0, false);
     frame(s, ctx);
     gfx::inject_mouse(TYPE_EDGE_X, HEADER_Y, gfx::MOUSE_LEFT, true);
     frame(s, ctx);
     for k in 1..5 {
-        gfx::inject_mouse(TYPE_EDGE_X - 10.0 * k, HEADER_Y, 0, false);
+        gfx::inject_mouse(TYPE_EDGE_X + 10.0 * k, HEADER_Y, 0, false);
         frame(s, ctx);
     }
-    gfx::inject_mouse(TYPE_EDGE_X - 40.0, HEADER_Y, gfx::MOUSE_LEFT, false);
+    gfx::inject_mouse(TYPE_EDGE_X + 40.0, HEADER_Y, gfx::MOUSE_LEFT, false);
     frames(s, ctx, 2);
-    check::eq(explorer::columns.type_w, before + 40.0, "a held drag on a column edge still resizes the column");
+    check::eq(type_width(), before + 40.0, "a held drag on a column divider still resizes the column");
+    check::that(explorer::sort_column == sort && explorer::sort_desc == desc,
+                "and its release, over the widened Type header, sorts nothing");
     explorer::reset_columns();
+}
+
+// A double-click on the Type divider sizes the column to its longest
+// type text, and a right-click on the header picks the column its menu's
+// Size "Type" to Fit acts on.
+fn column_fit(s: app::State&, ctx: ui::Context) {
+    explorer::reset_columns();
+    frames(s, ctx, 2);
+    check::that(explorer::rows.len > 0, "the list has rows to fit");
+    var longest: u8[>..] = [];
+    var best = -1;
+    for k in explorer::rows.len {
+        var t: u8[>..] = [];
+        explorer::row_text(2, explorer::rows[k], t);
+        if t.len > best { best = t.len; longest.clear(); longest.append(t); }
+    }
+    let col = stores::column_tables[stores::COLS_EXPLORER].cols[2];
+    let want = stores::fit_width(col, cols::measure(col, "Type", true), cols::measure(col, longest, false), true);
+    let sort = explorer::sort_column;
+    let desc = explorer::sort_desc;
+    click_at(s, ctx, TYPE_EDGE_X, HEADER_Y);
+    second_click_at(s, ctx, TYPE_EDGE_X, HEADER_Y);
+    check::eq(type_width(), want, "a double-click on a divider sizes its column to fit");
+    check::that(explorer::sort_column == sort && explorer::sort_desc == desc,
+                "and its release, over the Size header the fit moved under it, sorts nothing");
+    right_click_at(s, ctx, TYPE_HEADER_X, HEADER_Y);
+    check::eq(cols::menu_col[stores::COLS_EXPLORER], 2, "a right-click on the Type header aims the menu's fit at Type");
+    // The menu opens at the pointer: its edge (5), Size "Type" to Fit and Size
+    // All Columns to Fit (25 each), the separator (9), then the toggles #,
+    // Type, Size: Size's row is 114 to 139 px down.
+    click_at(s, ctx, TYPE_HEADER_X + 40.0, HEADER_Y + 126.0);
+    check::that(!stores::column_tables[stores::COLS_EXPLORER].cols[3].shown, "the header menu's Size item hides the Size column");
+    explorer::reset_columns();
+
+    // Columns wider than the list scroll sideways, the header with the rows,
+    // never past the last column's edge.
+    let ex = stores::COLS_EXPLORER;
+    stores::column_tables[ex].cols[1].width = 1400.0;
+    cols::scroll_x[ex] = 100000.0;
+    frames(s, ctx, 2);
+    let most = stores::table_width(stores::column_tables[ex]) - cols::view_w[ex];
+    check::that(most > 0.0 && cols::scroll_x[ex] == most, "the sideways scroll stops at the last column's edge");
+    cols::scroll_x[ex] = 0.0;
+    explorer::reset_columns();
+    frames(s, ctx, 2);
+    check::eq(cols::scroll_x[ex], 0.0, "and columns that fit do not scroll");
 }
 
 // The tree's arrows as the C#'s TreeView took them: Left closes an open
@@ -321,8 +383,8 @@ fn audio_submenu(s: app::State&, ctx: ui::Context) {
     s.mode = app::MODE_AUDIO;
     frames(s, ctx, 3);
     right_click_at(s, ctx, MENU_X, MENU_Y);
-    // Open, Reveal, Export, a separator, Rename, then Set Color; 5 px in from the top.
-    let item_y = MENU_Y + theme::MENU_EDGE + 4.0 * theme::CONTEXT_ITEM_H + theme::MENU_SEPARATOR_H + theme::CONTEXT_ITEM_H * 0.5;
+    // Open, Reveal, the two exports, a separator, Rename, then Set Color; 5 px in from the top.
+    let item_y = MENU_Y + theme::MENU_EDGE + 5.0 * theme::CONTEXT_ITEM_H + theme::MENU_SEPARATOR_H + theme::CONTEXT_ITEM_H * 0.5;
     gfx::inject_mouse(MENU_X + 40.0, item_y, 0, false);
     frames(s, ctx, 3);
     check::eq(theme::sub_id, 20, "Audio's right-click menu opens its Set Color submenu under the pointer");
@@ -411,7 +473,7 @@ fn run() {
     click(s, ctx);
     check::eq(explorer::cur_row, -1, "a click inside a dialog selects no row behind it");
     check::that(dialogs::is_open(), "and leaves the dialog open");
-    click_at(s, ctx, FAV_X, FAV_Y);
+    click_at(s, ctx, fav_x(), FAV_Y);
     check::eq(s.mode, app::MODE_EXPLORER, "while a dialog is open the main window's own Nuklear widgets take no click");
     ctrl_key(s, ctx, "6");
     check::eq(s.mode, app::MODE_EXPLORER, "nor do its keyboard shortcuts fire");
@@ -419,7 +481,7 @@ fn run() {
     frames(s, ctx, 2);
     click(s, ctx);
     check::that(explorer::cur_row >= 0, "with no dialog, the same click selects the row under it");
-    click_at(s, ctx, FAV_X, FAV_Y);
+    click_at(s, ctx, fav_x(), FAV_Y);
     check::eq(s.mode, app::MODE_FAVORITES, "and the mode button takes its click");
     ctrl_key(s, ctx, "1");
     check::eq(s.mode, app::MODE_EXPLORER, "and the shortcuts fire");
@@ -448,6 +510,8 @@ fn run() {
     click(s, ctx);
     check::that(explorer::cur_row >= 0, "with the viewer closed, the same click selects the row under it");
     viewer::shutdown();
+    // The sidebar's meshes go with this gfx session: the next test opens another.
+    preview::close();
 
     quick_clicks(s, ctx);
     double_click_folder(s, ctx);
@@ -456,6 +520,7 @@ fn run() {
     combo_escape(s, ctx);
     quick_nuklear_clicks(s, ctx);
     held_drag(s, ctx);
+    column_fit(s, ctx);
     held_tree_arrow(s, ctx);
 }
 

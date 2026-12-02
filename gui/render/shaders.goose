@@ -129,6 +129,18 @@ let MESH_FS = embed_shader("frag", FINISH, """
         vec3 v = normalize(u_eye.xyz - v_world);
         vec3 n = normalize(v_normal);
         if (dot(n, v) < 0.0) n = -n;
+
+        // Cavity: how fast the normal bends across the pixel, along the
+        // surface, darkens creases and lifts edges, as Blender's viewport does.
+        vec3 dpx = dFdx(v_world);
+        vec3 dpy = dFdy(v_world);
+        float lx = length(dpx);
+        float ly = length(dpy);
+        float curv = 0.0;
+        if (lx > 1e-6) curv += dot(dFdx(n), dpx / lx);
+        if (ly > 1e-6) curv += dot(dFdy(n), dpy / ly);
+        float cavity = clamp(1.0 + clamp(curv, -1.0, 1.0) * (has_tex ? 0.14 : 0.28), 0.72, 1.28);
+
         if (has_normal) n = perturb(n, v_world - u_eye.xyz, v_uv);
 
         vec3 key = normalize(u_light.xyz);
@@ -136,10 +148,10 @@ let MESH_FS = embed_shader("frag", FINISH, """
         float d_fill = max(dot(n, normalize(u_fill.xyz)), 0.0) * u_fill.w;
         vec3 ambient = mix(u_ground_ambient.rgb, u_sky_ambient.rgb, n.y * 0.5 + 0.5);
         vec3 h = normalize(key + v);
-        float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.22 * step(0.0, d_key);
-        float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.12;
+        float spec = pow(max(dot(n, h), 0.0), 48.0) * (has_tex ? 0.22 : 0.28) * step(0.0, d_key);
+        float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.16;
 
-        vec3 color = albedo * (ambient + u_light_color.rgb * d_key + vec3(0.55, 0.65, 0.8) * d_fill)
+        vec3 color = albedo * cavity * (ambient + u_light_color.rgb * d_key + vec3(0.55, 0.65, 0.8) * d_fill)
             + u_light_color.rgb * spec + ambient * rim;
         color = apply_fog(color, u_fog, length(u_eye.xyz - v_world));
         float a = blend ? base.a : 1.0;

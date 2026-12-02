@@ -2,7 +2,8 @@
 // array of shaders ("atem"-tagged structs); each shader's parameter list
 // points at texture structs, either embedded in this resource or naming a
 // streamed texture by hash. The base colour texture is picked by parameter
-// name rank, then any sRGB texture as a fallback.
+// name rank, then any sRGB texture as a fallback; every candidate is kept
+// in rank order so a mesh whose pick will not decode can try the next.
 
 import std;
 import dictionary;
@@ -53,6 +54,8 @@ struct Material {
     fallback: bool = false,
     params_first: i64 = 0,
     params_count: i64 = 0,
+    candidates_first: i64 = 0,          // into TextureCache.candidates
+    candidates_count: i64 = 0,
     has_tint_key: bool = false,
     tint_key: u64 = 0,
 }
@@ -92,11 +95,17 @@ fn find_embedded_dictionary(r: carve::Res, shader_array: i64, count: i64) -> i64
     return -1;
 }
 
-// Embedded textures decoded into the set once each, by texture struct offset.
+// A base colour texture a shader names: streamed by hash, or embedded at
+// the texture struct offset `embedded`.
+struct ColorCandidate { rank: i64, has_hash: bool = false, hash: u64 = 0, embedded: i64 = -1 }
+
+// Embedded textures decoded into the set once each, by texture struct
+// offset, and every shader's colour candidates.
 root struct TextureCache {
     embedded: dictionary<i64, EmbeddedTexture> = dictionary<i64, EmbeddedTexture> {},
     decoded: dictionary<i64, i64> = dictionary<i64, i64> {},
     max_dim: u32 = 0,
+    candidates: ColorCandidate[>..] = [],
 }
 
 fn embedded_texture(r: carve::Res, cache: TextureCache&, s: MeshSet&, tp: i64) -> i64 {
@@ -116,7 +125,6 @@ fn embedded_texture(r: carve::Res, cache: TextureCache&, s: MeshSet&, tp: i64) -
     return index;
 }
 
-struct Rank { tp: i64 = -1, has_hash: bool = false, hash: u64 = 0 }
 struct Streamed { param: u32, hash: u64, dxgi: u32, width: u32 }
 
 fn terrain_of(streamed: const Streamed[:], m: Material&) -> bool {
@@ -141,8 +149,7 @@ fn resolve_shader(r: carve::Res, sh: i64, cache: TextureCache&, catalog: const T
     let slots = r.sys_off(r.u64at(sh + 0x10));
     if pars < 0 || slots < 0 || pars + 8 > r.sys.len { return Material { pass: pass, .. }; }
 
-    var m = Material { pass: pass, hashes_first: s.hashes.len, .. };
-    var ranked: Rank[5] = [default<Rank>(); 5];
+    var m = Material { pass: pass, hashes_first: s.hashes.len, candidates_first: cache.candidates.len, .. };
     var normal_tp = -1;
     var normal_by_slot = false;
     var declares_color = false;
@@ -170,9 +177,8 @@ fn resolve_shader(r: carve::Res, sh: i64, cache: TextureCache&, catalog: const T
                 normal_by_slot = normal_by_slot || emb_slot;
             }
             if rank < 0 && is_srgb_format(emb.dxgi) { rank = SRGB_RANK; }
-            if rank >= 0 && ranked[rank].tp < 0 && !ranked[rank].has_hash && is_color_format(emb.dxgi)
-                && emb.width > MIN_SIZE && emb.height > MIN_SIZE {
-                ranked[rank] = Rank { tp: tp, .. };
+            if rank >= 0 && is_color_format(emb.dxgi) && emb.width > MIN_SIZE && emb.height > MIN_SIZE {
+                cache.candidates.push(ColorCandidate { rank: rank, embedded: tp, .. });
             }
             continue;
         }
@@ -184,8 +190,10 @@ fn resolve_shader(r: carve::Res, sh: i64, cache: TextureCache&, catalog: const T
         s.hashes.push(hash);
         if name == TINT_PARAM && !m.has_tint_key { m.has_tint_key = true; m.tint_key = hash; }
         let info = catalog_find(catalog, hash);
-        guard info else { continue; }
-        if info.width <= MIN_SIZE || info.height <= MIN_SIZE { continue; }
+        if !info || info.width <= MIN_SIZE || info.height <= MIN_SIZE {
+            if rank >= 0 { cache.candidates.push(ColorCandidate { rank: rank, has_hash: true, hash: hash, .. }); }
+            continue;
+        }
         streamed.push(Streamed { param: name, hash: hash, dxgi: info.dxgi_format, width: info.width });
         let hash_slot = contains(NORMAL_SLOTS, name) && !is_srgb_format(info.dxgi_format);
         if hash_slot && !normal_by_slot || normal_tp < 0 && !m.has_normal_hash && is_normal_format(info.dxgi_format) {
@@ -195,10 +203,13 @@ fn resolve_shader(r: carve::Res, sh: i64, cache: TextureCache&, catalog: const T
             normal_by_slot = normal_by_slot || hash_slot;
         }
         if rank < 0 && is_srgb_format(info.dxgi_format) { rank = SRGB_RANK; }
-        if rank < 0 || ranked[rank].tp >= 0 || ranked[rank].has_hash || !is_color_format(info.dxgi_format) { continue; }
-        ranked[rank] = Rank { has_hash: true, hash: hash, .. };
+        if rank >= 0 && is_color_format(info.dxgi_format) {
+            cache.candidates.push(ColorCandidate { rank: rank, has_hash: true, hash: hash, .. });
+        }
     }
     m.hashes_count = s.hashes.len - m.hashes_first;
+    m.candidates_count = cache.candidates.len - m.candidates_first;
+    stable_sort(cache.candidates[m.candidates_first..]) { a, b => a.rank < b.rank };
 
     if normal_tp >= 0 { m.normal = embedded_texture(r, cache, s, normal_tp); }
     m.shader = r.u32at(sh);
@@ -206,24 +217,23 @@ fn resolve_shader(r: carve::Res, sh: i64, cache: TextureCache&, catalog: const T
     for t in streamed { s.params.push(TexParam { param: t.param, hash: t.hash }); }
     m.params_count = streamed.len;
     if !declares_color && terrain_of(streamed, m) { return m; }
-    if declares_color { ranked[SRGB_RANK] = default<Rank>(); }
-    for rk, k in ranked {
-        let fallback = k == SRGB_RANK;
-        if rk.tp >= 0 {
-            let t = embedded_texture(r, cache, s, rk.tp);
-            if t >= 0 {
-                m.texture = t;
-                m.cutout = is_cutout(pass, rgba_of(s, s.textures[t]));
-                let e = cache.embedded.get(rk.tp);
-                if e { m.embedded_name = e.name; }
-                m.fallback = fallback;
-                return m;
-            }
+    // A streamed candidate the catalog lacks stays for the retry, unpicked.
+    for k in m.candidates_first..m.candidates_first + m.candidates_count {
+        let c = cache.candidates[k];
+        if c.embedded >= 0 {
+            let t = embedded_texture(r, cache, s, c.embedded);
+            if t < 0 { continue; }
+            m.texture = t;
+            m.cutout = is_cutout(pass, rgba_of(s, s.textures[t]));
+            let e = cache.embedded.get(c.embedded);
+            if e { m.embedded_name = e.name; }
+            m.fallback = c.rank == SRGB_RANK;
+            return m;
         }
-        if rk.has_hash {
+        if c.has_hash && (!catalog || catalog_find(catalog, c.hash)) {
             m.has_stream_hash = true;
-            m.stream_hash = rk.hash;
-            m.fallback = fallback;
+            m.stream_hash = c.hash;
+            m.fallback = c.rank == SRGB_RANK;
             return m;
         }
     }
@@ -260,8 +270,9 @@ fn geometry_shader_index(r: carve::Res, geoms: const Geometry[:], shader_count: 
 }
 
 // C# Materials.Resolve: one material per geometry, appended to `out`.
+// `cache` keeps the embedded textures and colour candidates the materials name.
 fn resolve_materials(r: carve::Res, geoms: const Geometry[:], catalog: const TextureCatalog?, shader_group: i64,
-                     s: MeshSet&, out: Material[>..]&) {
+                     s: MeshSet&, out: Material[>..]&, cache: TextureCache&) {
     let start = out.len;
     for g in geoms { out.push(Material { .. }); }
     var array_off = 0;
@@ -275,7 +286,7 @@ fn resolve_materials(r: carve::Res, geoms: const Geometry[:], catalog: const Tex
     }
     if count == 0 { return; }
 
-    var cache = TextureCache { max_dim: if catalog { catalog.max_dimension } else { 0 }, .. };
+    cache.max_dim = if catalog { catalog.max_dimension } else { 0 };
     read_embedded(r, find_embedded_dictionary(r, array_off, count), cache.embedded);
 
     var shaders: Material[>..] = [];

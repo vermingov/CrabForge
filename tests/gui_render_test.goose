@@ -18,6 +18,7 @@ import gui.render.overlay;
 import os;
 import gui.render.speed;
 import gui.render.pointer;
+import gui.render.spin;
 import gui.render.shaders;
 import core.bytes;
 import gui.stores.textmap;
@@ -306,6 +307,140 @@ fn hlsl() {
     }
 }
 
+// First Person (ModelViewport's FirstPersonMode): entering keeps the eye,
+// leaving keeps the view; the eye flies with Space up, Ctrl down, Shift
+// 3.5 times; the near plane comes in to 5 cm.
+fn first_person() {
+    var c = render::Camera { radius: 10.0, distance: 26.0, yaw: 0.7, pitch: 0.45, pan: float3 { 1.0, 2.0, 3.0 }, .. };
+    let eye = render::eye_of(c);
+    let look = normalize(render::target_of(c) - eye);
+    render::set_first_person(c, true);
+    check::that(c.first_person && distance(render::eye_of(c), eye) < 1e-3, "entering First Person keeps the eye");
+    check::that(distance(normalize(render::target_of(c) - render::eye_of(c)), look) < 1e-3, "and the direction");
+    check::that(near(render::frame_of(c, 800, 600).eye.x, eye.x), "the frame is seen from the eye");
+
+    let start = c.fp_pos;
+    check::that(render::apply_movement(c, render::Keys { up: true, .. }, 0.5, 1.0), "Space flies");
+    check::that(near(c.fp_pos.y - start.y, 2.5 * 0.5), "up at a quarter radius a second, 2.5 at least");
+    check::that(c.pan == float3 { 1.0, 2.0, 3.0 }, "the orbit's pan is left alone");
+    let mid = c.fp_pos;
+    render::apply_movement(c, render::Keys { slow: true, .. }, 0.5, 1.0);
+    check::that(near(c.fp_pos.y, start.y), "Ctrl flies down rather than slower");
+    var big = render::Camera { radius: 40.0, .. };
+    render::set_first_person(big, true);
+    let b0 = big.fp_pos;
+    render::apply_movement(big, render::Keys { forward: true, fast: true, .. }, 1.0, 2.0);
+    check::that(near(distance(big.fp_pos, b0), 10.0 * 2.0 * 3.5), "base 10 for a 40 m model, the speed preset, Shift 3.5x");
+    var world = render::Camera { streaming: true, radius: 140.0, .. };
+    render::set_first_person(world, true);
+    let w0 = world.fp_pos;
+    render::apply_movement(world, render::Keys { left: true, .. }, 1.0, 1.0);
+    check::that(near(distance(world.fp_pos, w0), 10.0), "10 m a second over the streamed map");
+
+    render::look(c, 100.0, 1000.0, render::DRAG_LOOK);
+    check::that(near(c.pitch, 1.55), "looking up stops at the pitch limit");
+    let fp = c.fp_pos;
+    let ahead = normalize(render::target_of(c) - fp);
+    render::set_first_person(c, false);
+    check::that(!c.first_person, "leaving First Person");
+    check::that(distance(render::eye_of(c), fp) < 1e-2, "the orbit's eye is where the flying eye was");
+    check::that(distance(render::target_of(c), fp + ahead * c.distance) < 1e-2, "the target its distance ahead");
+    check::that(mid != start, "moved meanwhile");
+}
+
+fn first_person_pointer() {
+    let dir = check::tmp("crabforge_fp_speed_test");
+    make_dir(dir);
+    delete_file(str(dir, "/viewspeed.txt"));
+    stores::test_dir.clear();
+    stores::test_dir.append(dir);
+    render::speed_loaded = false;
+
+    let r = ui::rect(100.0, 100.0, 400.0, 300.0);
+    var s = render::PointerState {};
+    var cam = render::Camera { radius: 10.0, distance: 26.0, .. };
+    render::set_first_person(cam, true);
+    var m = render::Pointer { p: float2 { 300.0, 250.0 }, in_window: true, pressed: [false, true, false], down: true,
+                              double_click: true, wheel: 0.0, blocked: false };
+    check::that(!render::pointer_input(s, cam, r, m), "a right press asks for no mouse");
+    check::that(s.focused && !s.dragging && near(cam.distance, 26.0), "but takes the keys, and resets nothing");
+    m.pressed = [true, false, false];
+    m.double_click = false;
+    check::that(render::pointer_input(s, cam, r, m), "a left press over the view asks to hold the mouse");
+    m.pressed = [false, false, false];
+    m.p = float2 { 310.0, 250.0 };
+    let yaw = cam.yaw;
+    render::pointer_input(s, cam, r, m);
+    check::that(near(cam.yaw, yaw - 10.0 * 0.004), "held refused, a left drag looks at 0.004 a pixel");
+    check::that(near(length(cam.pan), 0.0), "and never pans");
+    m.locked = true;
+    m.delta = float2 { -20.0, 0.0 };
+    render::pointer_input(s, cam, r, m);
+    check::that(near(cam.yaw, yaw - 10.0 * 0.004 + 20.0 * 0.0025) && !s.dragging, "held, the mouse looks at 0.0025 a pixel");
+
+    m.locked = false;
+    m.down = false;
+    m.wheel = 1.0;
+    render::pointer_input(s, cam, r, m);
+    check::eq(render::current_speed(), render::DEFAULT_SPEED + 1, "a notch up steps the speed preset");
+    check::that(near(cam.distance, 26.0), "rather than zooming");
+    m.wheel = -0.5;
+    render::pointer_input(s, cam, r, m);
+    check::eq(render::current_speed(), render::DEFAULT_SPEED + 1, "half a notch does not step yet");
+    render::pointer_input(s, cam, r, m);
+    check::eq(render::current_speed(), render::DEFAULT_SPEED, "two halves do");
+    m.wheel = 30.0;
+    render::pointer_input(s, cam, r, m);
+    check::eq(render::current_speed(), render::SPEEDS.len - 1, "and stop at the fastest");
+    check::that(near(render::SPEEDS[render::SPEEDS.len - 1], 32.0), "32x, near the C#'s 30x ceiling");
+    m.wheel = 0.0;
+
+    s.keep_out = ui::rect(400.0, 108.0, 92.0, 26.0);
+    m.p = float2 { 420.0, 120.0 };
+    m.pressed = [true, false, false];
+    check::that(!render::pointer_input(s, cam, r, m) && !s.focused, "a press on the page's control over the view is not the view's");
+
+    render::set_speed(render::DEFAULT_SPEED);
+    stores::test_dir.clear();
+}
+
+// Auto-rotate: the C#'s cubic-bezier(0.42, 0, 0.58, 1) ease, a pause while
+// the user moves the camera, the resume 1.5 s after it.
+fn spin() {
+    check::that(near(render::cubic_bezier_ease(0.5, 0.42, 0.0, 0.58, 1.0), 0.5), "ease-in-out is half way at half time");
+    check::that(render::cubic_bezier_ease(0.1, 0.42, 0.0, 0.58, 1.0) < 0.05, "and starts slowly");
+    check::that(near(render::cubic_bezier_ease(0.0, 0.42, 0.0, 0.58, 1.0), 0.0) &&
+                near(render::cubic_bezier_ease(1.2, 0.42, 0.0, 0.58, 1.0), 1.0), "clamped at both ends");
+    var last: f32 = 0.0;
+    var rising = true;
+    for i in 21 {
+        let e = render::cubic_bezier_ease(i / 20.0, 0.42, 0.0, 0.58, 1.0);
+        if e < last { rising = false; }
+        last = e;
+    }
+    check::that(rising, "never turns back");
+
+    var cam = render::Camera { .. };
+    var s = render::Spin {};
+    check::that(!render::spin_step(s, cam, 10.0, 0.1, false), "off, nothing turns");
+    render::set_spin(s, true, 10.0);
+    check::that(render::spin_step(s, cam, 10.45, 0.1, false), "switched on, it turns");
+    let half = cam.yaw - 0.7;
+    check::that(near(half, 0.1 * 0.35 * 0.5), "half way through the 0.9 s ease in, at half speed");
+    let before = cam.yaw;
+    check::that(!render::spin_step(s, cam, 11.0, 0.1, true), "a drag or a held key pauses it");
+    check::that(cam.yaw == before, "and the camera stays");
+    check::that(!render::spin_step(s, cam, 12.4, 0.1, false), "still paused 1.4 s after");
+    check::that(render::spin_step(s, cam, 12.6, 0.1, false), "turning again after 1.5 s");
+    let slow = cam.yaw - before;
+    check::that(slow > 0.0 && slow < 0.1 * 0.35 * 0.01, "easing back in from nearly still");
+    let full_from = cam.yaw;
+    render::spin_step(s, cam, 14.2, 0.1, false);
+    check::that(near(cam.yaw - full_from, 0.1 * 0.35), "full speed once the 1.6 s ramp is done");
+    render::set_spin(s, false, 15.0);
+    check::that(!render::spin_step(s, cam, 15.1, 0.1, false), "switched off, it stops");
+}
+
 fn ::test_gui_render() {
     gui_render_test::camera();
     gui_render_test::detail();
@@ -316,5 +451,8 @@ fn ::test_gui_render() {
     gui_render_test::zoom_steps();
     gui_render_test::speeds();
     gui_render_test::pointer();
+    gui_render_test::first_person();
+    gui_render_test::first_person_pointer();
+    gui_render_test::spin();
     gui_render_test::hlsl();
 }

@@ -8,6 +8,17 @@ this file.
 
 ## Code included in the CrabForge sources
 
+### bcpack-rs
+
+`core/ttpf/bcpack_bc7.goose` and `core/ttpf/bcpack_bc7_tables.goose` are a Goose port of the
+BC7 block rebuild and its constant control/dictionary tables from
+https://github.com/Ahmet-Dedeler/bcpack-rs (Copyright (c) 2026 Ahmet Dedeler), a clean-room
+BCPack decoder that contains no game data, carried over from the C# edition's `BcPackBc7.cs`
+and `Bc7.json`. The tables describe the BC7 block format and were fitted from decoded block
+streams; they are not extracted assets. Used under the MIT License
+([licenses/bcpack-rs-LICENSE-MIT.txt](licenses/bcpack-rs-LICENSE-MIT.txt)) or the Apache License
+2.0 ([licenses/bcpack-rs-LICENSE-APACHE.txt](licenses/bcpack-rs-LICENSE-APACHE.txt)), at your option.
+
 ### Microsoft silicon-rans
 
 `core/ttpf/bcpack_models.goose` holds the five rANS model tables (`base_table`,

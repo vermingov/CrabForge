@@ -22,6 +22,8 @@ import gui.explorer.textures;
 import gui.explorer.rows;
 import gui.explorer.state;
 import gui.explorer.actions;
+import gui.stores.column_layout;
+import gui.columns;
 namespace favview;
 
 let FILTERS = ["All", "Audio", "Video", "Models", "Textures", "Other"];
@@ -127,58 +129,53 @@ fn sync() {
     if dirty { refresh(); }
 }
 
-// The columns (Grid "*,220,110,200") of a row or of the header, `r` wide.
-struct Cols { type_x: f32, size_x: f32, loc_x: f32, right: f32 }
+let COLS = stores::COLS_FAVORITES;
 
-fn cols(r: ui::Rect) -> Cols {
-    let right = r.x + r.w;
-    return Cols { type_x: right - 530.0, size_x: right - 310.0, loc_x: right - 200.0, right: right };
+// A favorite's text in column `c` (Name, Type, Size, Location).
+fn item_text(c: i64, item: explorer::Row, out: u8[>..]&) {
+    match c {
+        0 => { let name = display_of(item); out.append(name); },
+        1 => { explorer::row_type(out, item); },
+        2 => { explorer::row_size_text(out, item); },
+        _ => { explorer::row_location(out, item); },
+    }
 }
 
-// A row: the star (12 px) and the glyph 7 apart from 6 px in, the name 7
-// after them, then Type, Size (right-aligned) and Location 6 px in each.
+fn cell_text(c: i64, k: i64, out: u8[>..]&) { item_text(c, items[k], out); }
+
+// A row: the star (Margin 6,0,6,0) and glyph (7 after it) before the name,
+// then Type, Size (right-aligned) and Location, Padding 6,0 each.
 fn row(ctx: ui::Context, k: i64) {
     let state, r = ui::widget(ctx);
     if state == ui::WIDGET_INVALID { return; }
     let item = items[k];
     let hovered = state == ui::WIDGET_VALID && gate::hovering(ctx, r);
     theme::row_fill(ctx, r, k == selected, hovered, false);
-    let c = cols(r);
-    var x = r.x + 6.0;
-    theme::icon_at(ctx, x - 0.5, r, icons::STAR, ui::rgb_hex(explorer::STAR_COLOR));
-    x += 12.0 + 7.0;
-    theme::icon_at(ctx, x, r, explorer::row_glyph(item), theme::pal.file_glyph);
-    x += theme::ICON_BOX + 7.0;
-    explorer::text_in(ctx, ui::rect(x, r.y, c.type_x - x - 6.0, r.h), display_of(item), theme::fonts.text, theme::pal.text, false);
-    var t: u8[>..] = [];
-    explorer::row_type(t, item);
-    explorer::text_in(ctx, ui::rect(c.type_x + 6.0, r.y, 208.0, r.h), t, theme::fonts.text, theme::pal.subtle, false);
-    var s: u8[>..] = [];
-    explorer::row_size_text(s, item);
-    explorer::text_in(ctx, ui::rect(c.size_x + 6.0, r.y, 98.0, r.h), s, theme::fonts.text, theme::pal.subtle, true);
-    var l: u8[>..] = [];
-    explorer::row_location(l, item);
-    explorer::text_in(ctx, ui::rect(c.loc_x + 6.0, r.y, 188.0, r.h), l, theme::fonts.text, theme::pal.subtle, false);
-    if state != ui::WIDGET_VALID { return; }
+    let xs = cols::lefts(COLS, r);
+    if cols::shown(COLS, 0) {
+        cols::name_cell(ctx, cols::rect(COLS, 0, xs, r), true, 0.0, explorer::row_glyph(item), display_of(item), theme::pal.text);
+    }
+    for c in 1..4 {
+        var s: u8[>..] = [];
+        item_text(c, item, s);
+        cols::text_cell(ctx, COLS, c, xs, r, s, theme::pal.subtle);
+    }
+    if state != ui::WIDGET_VALID || cols::dragging() { return; }
     if hovered && (gate::pressed(ctx, ui::BUTTON_LEFT) || gate::pressed(ctx, ui::BUTTON_RIGHT)) { selected = k; }
     if gate::click_in(ctx, ui::BUTTON_DOUBLE, r) { open_selected(); }
 }
 
-// The header: semibold names 6 px down (Name 10 in, the rest 6), 14 px
-// short of the right edge, on the surface with a 1 px border under it.
+// The header (gui/columns.goose), on the surface with a 1 px border under it.
 fn headers(ctx: ui::Context) {
     ui::layout_row_dynamic(ctx, 28.0, 1);
-    let state, r0 = ui::widget(ctx);
+    let state, r = ui::widget(ctx);
     if state == ui::WIDGET_INVALID { return; }
-    ui::fill_rect(ctx, ui::rect(r0.x, r0.y + 27.0, r0.w, 1.0), 0.0, theme::pal.border);
-    let r = ui::rect(r0.x, r0.y, r0.w - 14.0, 27.0);
-    let c = cols(r);
-    let f = theme::fonts.bold;
-    explorer::text_in(ctx, ui::rect(r.x + 10.0, r.y, 100.0, r.h), "Name", f, theme::pal.text, false);
-    explorer::text_in(ctx, ui::rect(c.type_x + 6.0, r.y, 100.0, r.h), "Type", f, theme::pal.text, false);
-    explorer::text_in(ctx, ui::rect(c.size_x + 6.0, r.y, 98.0, r.h), "Size", f, theme::pal.text, true);
-    explorer::text_in(ctx, ui::rect(c.loc_x + 6.0, r.y, 100.0, r.h), "Location", f, theme::pal.text, false);
+    header_rect = r;
+    cols::header(ctx, COLS, r, -1, false, items.len, cell_text);
 }
+
+// Where the header was drawn, for its menu after the list.
+var header_rect = ui::rect(0.0, 0.0, 0.0, 0.0);
 
 let MENU_ITEMS = ["Open", "Rename Favorite...", "Remove from Favorites", "Copy name"];
 
@@ -266,6 +263,8 @@ fn draw(ctx: ui::Context, w: f32, h: f32) {
         }
         theme::list_end(ctx);
     }
+    cols::hscroll(ctx, COLS, area);
     context_menu(ctx, area);
+    cols::header_menu(ctx, COLS, header_rect, items.len, cell_text);
     ui::pop_style(ctx);
 }

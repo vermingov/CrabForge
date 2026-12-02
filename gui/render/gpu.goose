@@ -15,6 +15,7 @@ import dictionary;
 import gfx;
 import gui.render.camera;
 import gui.render.pointer;
+import gui.render.spin;
 import gui.render.atmosphere;
 import gui.render.mesh_data;
 import gui.render.shaders;
@@ -27,13 +28,14 @@ namespace render;
 let SAMPLES = 4;
 let UPLOAD_BUDGET: f64 = 0.006;
 let WATER_LEVEL: f32 = 0.0;
-let MAX_VIEWS = 8;
+let MAX_VIEWS = 9;
 let TEXTURE_SLOTS = 7;
 
 // The views pages use; others are free for more.
 let VIEW_WORLD = 0;
 let VIEW_PEDS = 1;
 let VIEW_MODEL = 2;
+let VIEW_PREVIEW = 3;            // the 3D Model Preview Sidebar (gui/preview)
 
 struct VertexUniforms { mvp: float4x4, model: float4x4 }
 struct SceneUniforms { light: float4, light_color: float4, fill: float4, sky_ambient: float4,
@@ -130,12 +132,17 @@ struct View {
     time_of_day: f64 = 13.0,
     show_water: bool = true,
     wireframe: bool = false,
+    show_textures: bool = true,     // off: the untextured clay look of the C#'s Textures toggle
+    spin: Spin = Spin {},
     chunks: i64 = 0,
     has_single: bool = false,
     pointer: PointerState = PointerState {},
     // Movement keys (bits of render::taken_bit) the window holding the view
     // uses for something else, so they do not fly its camera.
     taken_keys: u32 = 0,
+    // The window holding the view handles F and Escape itself (the C#
+    // viewer's key handler saw them before its viewport did).
+    window_keys: bool = false,
     last_frame: f64 = 0.0,
     last_eye: float3 = float3 { 0.0, 0.0, 0.0 },
     // The eye while streaming, in game space, and its height over the
@@ -157,7 +164,7 @@ var pool = Pool {};
 // Whether this frame's poll left meshes waiting.
 var backlog = false;
 var pipes = Pipelines {};
-var views: View[8];
+var views: View[9];
 
 fn mesh_desc(blended: bool, wireframe: bool, instanced: bool) -> gfx::PipelineDesc {
     var d = gfx::PipelineDesc { depth_test: true, depth_write: !blended, depth_compare: gfx::COMPARE_LESS_EQUAL,
@@ -582,13 +589,11 @@ fn scene_uniforms(v: View, f: Frame, a: Atmosphere) -> SceneUniforms {
                                ground_ambient: v4(a.ground_ambient, 0.0), fog: v4(a.horizon, fog_density(v, a)),
                                eye: v4(f.eye, 1.0) };
     }
-    let up = float3 { 0.0, 1.0, 0.0 };
-    let to_eye = normalize(f.eye - f.target);
-    let side = normalize(cross(up, to_eye));
-    let light = normalize(to_eye + side * 0.6 + up * 0.8);
-    return SceneUniforms { light: v4(light, 0.0), light_color: float4 { 0.95, 0.91, 0.86, 0.0 },
-                           fill: v4(normalize(float3 { -light.x, 0.35, -light.z }), 0.35),
-                           sky_ambient: float4 { 0.30, 0.33, 0.38, 0.0 }, ground_ambient: float4 { 0.16, 0.15, 0.14, 0.0 },
+    // The fixed studio rig: a warm key high on one side, a cool fill low on
+    // the other, sky and ground ambient; the rim comes from the shader.
+    return SceneUniforms { light: v4(normalize(float3 { 0.55, 0.78, 0.45 }), 0.0), light_color: float4 { 1.00, 0.95, 0.89, 0.0 },
+                           fill: v4(normalize(float3 { -0.65, 0.25, -0.50 }), 0.40),
+                           sky_ambient: float4 { 0.32, 0.36, 0.42, 0.0 }, ground_ambient: float4 { 0.11, 0.11, 0.12, 0.0 },
                            fog: float4 { 0.0, 0.0, 0.0, 0.0 }, eye: v4(f.eye, 1.0) };
 }
 
@@ -655,10 +660,11 @@ fn draw_meshes(v: View&, id: i64, f: Frame, vu: VertexUniforms, su: SceneUniform
                 b.tex[s] = d.tex[s];
             }
         }
+        let textured = v.show_textures;
         let flags = DrawUniforms {
-            flags: int4 { if d.tex[0] >= 0 { 1 } else { 0 }, if d.tex[1] >= 0 { 1 } else { 0 },
+            flags: int4 { if textured && d.tex[0] >= 0 { 1 } else { 0 }, if textured && d.tex[1] >= 0 { 1 } else { 0 },
                           if d.cutout { 1 } else { 0 }, if blended { 1 } else { 0 } },
-            layers: int4 { d.layer_count as i32, 0, 0, 0 } };
+            layers: int4 { if textured { d.layer_count as i32 } else { 0 }, 0, 0, 0 } };
         if b.fresh || flags != b.flags {
             gfx::uniforms(gfx::FRAGMENT, 1, flags);
             b.flags = flags;

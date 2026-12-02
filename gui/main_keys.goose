@@ -28,8 +28,8 @@ namespace mainkeys;
 
 // app.goose's modes.
 let EXPLORER = 0;
-let AUDIO = 3;
-let RADIO = 4;
+let AUDIO = 4;
+let RADIO = 5;
 
 fn bound(slot: i64, key: const u8[:]) -> bool { key == stores::binding_key(slot) }
 

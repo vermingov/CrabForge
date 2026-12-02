@@ -41,6 +41,10 @@ struct Camera {
     use_saved_camera: bool = false,
     view_radius: f32 = 3000.0,
     ground_y: f32 = 0.0,
+    // The First-Person fly camera: the eye itself moves, looking along yaw
+    // and pitch, and the orbit's distance waits for it to end.
+    first_person: bool = false,
+    fp_pos: float3 = float3 { 0.0, 0.0, 0.0 },
 }
 
 // One frame's matrices and what culling needs.
@@ -53,10 +57,24 @@ struct Frame {
     planes: float4[6],
 }
 
-fn target_of(c: Camera) -> float3 { c.center + c.pan }
+// From the target towards the eye.
+fn back_of(c: Camera) -> float3 { float3 { cos(c.pitch) * sin(c.yaw), sin(c.pitch), cos(c.pitch) * cos(c.yaw) } }
 
-fn eye_of(c: Camera) -> float3 {
-    target_of(c) + float3 { cos(c.pitch) * sin(c.yaw), sin(c.pitch), cos(c.pitch) * cos(c.yaw) } * c.distance
+fn target_of(c: Camera) -> float3 { if c.first_person { c.fp_pos - back_of(c) } else { c.center + c.pan } }
+
+fn eye_of(c: Camera) -> float3 { if c.first_person { c.fp_pos } else { c.center + c.pan + back_of(c) * c.distance } }
+
+// Into First Person the eye stays where the orbit had it; out of it, the
+// orbit's target goes to the point the eye looks at, the orbit's distance
+// ahead, so the view does not jump either way.
+fn set_first_person(c: Camera&, on: bool) {
+    if c.first_person == on { return; }
+    if on {
+        c.fp_pos = eye_of(c);
+    } else {
+        c.pan = c.fp_pos - back_of(c) * c.distance - c.center;
+    }
+    c.first_person = on;
 }
 
 fn reset_view(c: Camera&) {
@@ -152,9 +170,14 @@ fn drag(c: Camera&, dx: f32, dy: f32, panning: bool) {
             c.pan = c.pan + (-right * dx + float3 { 0.0, 1.0, 0.0 } * dy) * k;
         }
     } else {
-        c.yaw -= dx * 0.008;
-        c.pitch = clamp(c.pitch + dy * 0.008, -PITCH_LIMIT, PITCH_LIMIT);
+        look(c, dx, dy, 0.008);
     }
+}
+
+// Turns the camera by dx, dy pixels at `k` radians a pixel.
+fn look(c: Camera&, dx: f32, dy: f32, k: f32) {
+    c.yaw -= dx * k;
+    c.pitch = clamp(c.pitch + dy * k, -PITCH_LIMIT, PITCH_LIMIT);
 }
 
 // The wheel turned by `wheel` notches this frame (positive: away from the
@@ -173,10 +196,12 @@ struct Keys {
 
 fn any_move(k: Keys) -> bool { k.forward || k.back || k.right || k.left || k.up || k.down }
 
-// Flies the target; false when no movement key is held. `scale` is the
-// views' speed setting, a factor on the original's speed.
+// Flies the target, or in First Person the eye; false when no movement key
+// is held. `scale` is the views' speed setting, a factor on the original's
+// speed. In First Person, Ctrl goes down rather than slower and Shift is
+// 3.5 times faster rather than 4.
 fn apply_movement(c: Camera&, k: Keys, dt: f32, scale: f32 = 1.0) -> bool {
-    let forward = -float3 { cos(c.pitch) * sin(c.yaw), sin(c.pitch), cos(c.pitch) * cos(c.yaw) };
+    let forward = -back_of(c);
     let up = float3 { 0.0, 1.0, 0.0 };
     let right = normalize(cross(forward, up));
     var move = float3_0;
@@ -185,8 +210,14 @@ fn apply_movement(c: Camera&, k: Keys, dt: f32, scale: f32 = 1.0) -> bool {
     if k.right { move = move + right; }
     if k.left { move = move - right; }
     if k.up { move = move + up; }
-    if k.down { move = move - up; }
+    if k.down || (c.first_person && k.slow) { move = move - up; }
     if move.x == 0.0 && move.y == 0.0 && move.z == 0.0 { return false; }
+    if c.first_person {
+        let base_speed = if c.streaming { 10.0 } else { max(c.radius * 0.25, 2.5) };
+        let speed = base_speed * scale * (if k.fast { 3.5 } else { 1.0 });
+        c.fp_pos = c.fp_pos + normalize(move) * (speed * dt);
+        return true;
+    }
     let base_speed = if c.streaming { 2.5 * clamp(c.distance, 2.0, 40.0) } else { max(c.radius * 0.35, 2.0) };
     let speed = base_speed * scale * (if k.fast { 4.0 } else { 1.0 }) * (if k.slow { 0.25 } else { 1.0 });
     c.pan = c.pan + normalize(move) * (speed * dt);
@@ -197,7 +228,7 @@ fn frame_of(c: Camera, w: i64, h: i64) -> Frame {
     let target = target_of(c);
     let eye = eye_of(c);
     let view = look_at(eye, target, float3 { 0.0, 1.0, 0.0 });
-    let near = max(c.distance * 0.005, 0.05);
+    let near = if c.first_person { 0.05 } else { max(c.distance * 0.005, 0.05) };
     let far = if c.streaming { c.distance + max(7000.0, c.view_radius * 1.2) } else { c.distance + c.radius * 4.0 };
     let proj = perspective(FOV, w as f32 / max(h, 1), near, far);
     let vp = mul(proj, view);

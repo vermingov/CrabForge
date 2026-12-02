@@ -22,16 +22,17 @@ import gui.audio.pane;
 import gui.audio.actions;
 import gui.radio.types;
 import gui.radio.model;
+import gui.radio.sim;
+import gui.radio.sim_view;
+import gui.stores.column_layout;
+import gui.columns;
+import gui.preview.column;
 namespace radioview;
 
-let PANE_W: f32 = 340.0;
 let LEFT_W: f32 = 260.0;
-// Type | Tracks | Length | Size | Archive, right to left.
-let BANK_COLS: f32[5] = [155.0, 78.0, 64.0, 58.0, 115.0];
-// Artist | Duration | Size | Archive, right to left.
-let SONG_COLS: f32[4] = [155.0, 82.0, 70.0, 170.0];
-// #, Title (the rest), Artist, Kind, Duration, Size, Archive, left to right.
-let TRACK_COLS: f32[7] = [40.0, 0.0, 170.0, 64.0, 70.0, 82.0, 155.0];
+let BANK_COLS = stores::COLS_RADIO_BANKS;
+let SONG_COLS = stores::COLS_RADIO_SONGS;
+let TRACK_COLS = stores::COLS_RADIO_TRACKS;
 
 var shown_generation = -1;
 var last_frame: i64 = -10;
@@ -128,16 +129,17 @@ fn draw(ctx: ui::Context, w: f32, h: f32) {
     }
 
     // MainWindow's grid: the banks, groups and stations (260), a splitter,
-    // the banks, songs or a station's playlist, and the shared preview (340)
+    // the banks, songs or a station's playlist, and the shared preview (360, resizable)
     // after another splitter while it is open.
     let pane = audioplay::is_open();
     let page = ui::window_get_content_region(ctx);
     audioplay::flat_begin(ctx);
     let o = audioplay::space_begin(ctx, page.h);
-    let pane_x = if pane { o.x + o.w - PANE_W } else { o.x + o.w };
+    let pane_w = preview::audio_width;
+    let pane_x = if pane { o.x + o.w - pane_w } else { o.x + o.w };
     let right_x = o.x + LEFT_W + audioplay::SPLITTER;
     audioplay::splitter(ctx, ui::rect(o.x + LEFT_W, o.y, audioplay::SPLITTER, o.h));
-    if pane { audioplay::splitter(ctx, ui::rect(pane_x - audioplay::SPLITTER, o.y, audioplay::SPLITTER, o.h)); }
+    if pane { preview::audio_splitter_at(ctx, o, ui::rect(pane_x - audioplay::SPLITTER, o.y, audioplay::SPLITTER, o.h)); }
     audioplay::put(ctx, o, ui::rect(o.x, o.y, LEFT_W, o.h));
     if ui::group_begin(ctx, "radio-left", ui::WINDOW_NO_SCROLLBAR) {
         left(ctx, o.h);
@@ -159,9 +161,9 @@ fn draw(ctx: ui::Context, w: f32, h: f32) {
         ui::group_end(ctx);
     }
     if pane {
-        audioplay::put(ctx, o, ui::rect(pane_x, o.y, PANE_W, o.h));
+        audioplay::put(ctx, o, ui::rect(pane_x, o.y, pane_w, o.h));
         if ui::group_begin(ctx, "radio-pane", ui::WINDOW_NO_SCROLLBAR) {
-            audioplay::draw_pane(ctx, PANE_W, o.h);
+            audioplay::draw_pane(ctx, pane_w, o.h);
             audioplay::pane_requests();
             ui::group_end(ctx);
         }
@@ -171,10 +173,16 @@ fn draw(ctx: ui::Context, w: f32, h: f32) {
     if !radio::playlist_mode {
         if radio::songs_mode { song_menu(ctx, menu_bounds); } else { bank_menu(ctx, menu_bounds); }
     }
+    if header_table == BANK_COLS { cols::header_menu(ctx, BANK_COLS, header_bounds, radio::bank_view.len, bank_cell); }
+    else if header_table == SONG_COLS { cols::header_menu(ctx, SONG_COLS, header_bounds, radio::song_view.len, song_cell); }
+    else { cols::header_menu(ctx, TRACK_COLS, header_bounds, radio::playlist_view.len, track_cell); }
 }
 
-// Where the bank or song list was drawn, for its context menu after the page.
+// Where the bank or song list was drawn, for its context menu after the page;
+// the header on show and its table, for the header's menu.
 var menu_bounds = ui::rect(0.0, 0.0, 0.0, 0.0);
+var header_bounds = ui::rect(0.0, 0.0, 0.0, 0.0);
+var header_table = BANK_COLS;
 
 // OnIsRadioModeChanged: Radio.Activate, and the selected bank loads again.
 fn activate() {
@@ -224,7 +232,7 @@ fn left(ctx: ui::Context, h: f32) {
     }
     y += 30.0;
 
-    let buttons_y = o.y + h - 8.0 - 56.0;
+    let buttons_y = o.y + h - 8.0 - 56.0 - radiosim::controls_height(ctx, cw);
     let b = ui::rect(x, y, cw, max(0.0, buttons_y - 6.0 - y));
     // RadioStationList's PointerPressed: a press anywhere in it takes the keys from the pane.
     if audioplay::pressed_in(ctx, b) {
@@ -267,6 +275,7 @@ fn left(ctx: ui::Context, h: f32) {
                                  "Label the selected bank as host lines for the selected station and add it to that station's Host Lines") {
         radio::label_bank_as_host();
     }
+    radiosim::draw_controls(ctx, o, x, buttons_y + 60.0, cw);
     ui::layout_space_end(ctx);
 }
 
@@ -303,10 +312,18 @@ fn station_row(ctx: ui::Context, i: i64) -> audioplay::RowHit {
     } else if state == ui::WIDGET_VALID && gate::hovering(ctx, r) {
         theme::show_tip(ctx, radio::txt(s.key));
     }
+    // The playing indicator (Margin 0,0,6,0) before the name while the station's mix plays.
+    var nx = r.x + 6.0;
+    if i == radiosim::playing_station {
+        audioplay::icon_at(ctx, nx, audioplay::ICON_W, r, icons::MUSIC, theme::pal.accent);
+        let ir = ui::rect(nx, r.y, audioplay::ICON_W, r.h);
+        if gate::hovering(ctx, ir) { theme::show_tip(ctx, "Currently playing"); }
+        nx += audioplay::ICON_W + 6.0;
+    }
     let font = ui::font(ctx);
     var name: u8[>..] = [];
-    audioplay::fit(name, font, radio::txt(s.name), r.w - 12.0 - (if bw > 0.0 { bw + 6.0 } else { 0.0 }));
-    audioplay::text_at(ctx, font, r.x + 6.0, audioplay::centred_top(r.y, r.h, font), name, theme::pal.text);
+    audioplay::fit(name, font, radio::txt(s.name), r.x + r.w - 6.0 - nx - (if bw > 0.0 { bw + 6.0 } else { 0.0 }));
+    audioplay::text_at(ctx, font, nx, audioplay::centred_top(r.y, r.h, font), name, theme::pal.text);
     return audioplay::hit(ctx, state, r);
 }
 
@@ -353,9 +370,9 @@ fn banks(ctx: ui::Context, o: ui::Rect) {
     }
 
     let hy = r.y + r.h;
-    let names = ["Archive", "Size", "Length", "Tracks", "Type"];
-    let right = [false, true, true, true, false];
-    audioplay::column_header(ctx, ui::rect(o.x, hy, o.w, audioplay::HEADER_H), "Name", names, BANK_COLS, right);
+    header_bounds = ui::rect(o.x, hy, o.w, audioplay::HEADER_H);
+    header_table = BANK_COLS;
+    cols::header(ctx, BANK_COLS, header_bounds, -1, false, radio::bank_view.len, bank_cell);
     let bounds = ui::rect(o.x, hy + audioplay::HEADER_H, o.w, max(0.0, o.y + o.h - hy - audioplay::HEADER_H));
     menu_bounds = bounds;
     // RadioBankList's PointerPressed.
@@ -377,6 +394,7 @@ fn banks(ctx: ui::Context, o: ui::Rect) {
         for k in view.begin..view.end { bank_row(ctx, radio::bank_view[k]); }
         ui::list_view_end(ctx);
     }
+    cols::hscroll(ctx, BANK_COLS, bounds);
     if has_keys(FOCUS_BANKS) { bank_keys(ctx); }
 }
 
@@ -400,24 +418,34 @@ fn empty_station_hint(ctx: ui::Context, o: ui::Rect, b: ui::Rect) {
     }
 }
 
-// RadioBankItem's template: as AudioRowItem's, with Type 115, Tracks 58,
-// Length 64, Size 78 and Archive 155.
+// RadioBankItem's text in column `c` (Name, Type, Tracks, Length, Size, Archive).
+fn bank_text(c: i64, i: i64, out: u8[>..]&) {
+    let b = radio::banks[i];
+    match c {
+        0 => { out.append(radio::txt(b.display)); },
+        1 => { out.append(radio::type_text(b)); },
+        2 => { out.append(radio::tracks_text(b.meta)); },
+        3 => { out.append(audioplay::duration_text(b.meta.max_track_seconds)); },
+        4 => { out.append(audioplay::size_text(radio::bank_entry(b).size)); },
+        _ => { out.append(index::archive_path(game::ix, radio::bank_entry(b))); },
+    }
+}
+
+fn bank_cell(c: i64, k: i64, out: u8[>..]&) { bank_text(c, radio::bank_view[k], out); }
+
+// RadioBankItem's template: as AudioRowItem's.
 fn bank_row(ctx: ui::Context, i: i64) {
     let b = radio::banks[i];
-    let e = radio::bank_entry(b);
     let state, r = audioplay::row(ctx);
     guard state != ui::WIDGET_INVALID else { return; }
     audioplay::paint_row(ctx, state, r, b.mark || i == radio::selected_bank, b.tags.color, b.tags.has_color);
-    var xs: f32[6] = [0.0; 6];
-    audioplay::columns(r, BANK_COLS, xs);
-    let sub = theme::pal.subtle;
-    audioplay::cell(ctx, r, xs[1], BANK_COLS[0], index::archive_path(game::ix, e), sub, false);
-    audioplay::cell(ctx, r, xs[2], BANK_COLS[1], audioplay::size_text(e.size), sub, true);
-    let mono = audioplay::mono(ctx);
-    audioplay::cell_in(ctx, mono, r, xs[3], BANK_COLS[2], audioplay::duration_text(b.meta.max_track_seconds), sub, true);
-    audioplay::cell_in(ctx, mono, r, xs[4], BANK_COLS[3], radio::tracks_text(b.meta), sub, true);
-    audioplay::cell(ctx, r, xs[5], BANK_COLS[4], radio::type_text(b), sub, false);
-    audioplay::name_cell(ctx, r, xs[5], b.tags.has_color, b.tags.favorite, radio::txt(b.display));
+    let xs = cols::lefts(BANK_COLS, r);
+    cols::name_cell(ctx, cols::rect(BANK_COLS, 0, xs, r), b.tags.favorite, 6.0, icons::FILE_AUDIO, radio::txt(b.display), theme::pal.text);
+    for c in 1..6 {
+        var s: u8[>..] = [];
+        bank_text(c, i, s);
+        cols::text_cell(ctx, BANK_COLS, c, xs, r, s, theme::pal.subtle);
+    }
     let hit = audioplay::hit(ctx, state, r);
     if hit.clicked || hit.right { select_bank(i, hit.right); }
     if hit.double { audioplay::open_row(b.row); }
@@ -562,9 +590,9 @@ fn songs(ctx: ui::Context, o: ui::Rect) {
         audioplay::progress_bar(ctx, ui::rect(o.x + 8.0, hy + 4.0 + lh + 4.0, o.w - 16.0, 4.0), theme::pal.chrome, (radio::song_scan_progress / 100.0) as f32);
         hy += strip.h;
     }
-    let names = ["Archive", "Size", "Duration", "Artist"];
-    let right = [false, true, true, false];
-    audioplay::column_header(ctx, ui::rect(o.x, hy, o.w, audioplay::HEADER_H), "Song", names, SONG_COLS, right);
+    header_bounds = ui::rect(o.x, hy, o.w, audioplay::HEADER_H);
+    header_table = SONG_COLS;
+    cols::header(ctx, SONG_COLS, header_bounds, -1, false, radio::song_view.len, song_cell);
     let bounds = ui::rect(o.x, hy + audioplay::HEADER_H, o.w, max(0.0, o.y + o.h - hy - audioplay::HEADER_H));
     menu_bounds = bounds;
     // RadioSongList's PointerPressed.
@@ -582,24 +610,37 @@ fn songs(ctx: ui::Context, o: ui::Rect) {
         for k in view.begin..view.end { song_row(ctx, radio::song_view[k]); }
         ui::list_view_end(ctx);
     }
+    cols::hscroll(ctx, SONG_COLS, bounds);
     if has_keys(FOCUS_SONGS) { song_keys(ctx); }
 }
 
-// RadioSongItem's template: Artist 170, Duration 70, Size 82, Archive 155,
-// and the file glyph and name in Margin 6,0.
+// RadioSongItem's text in column `c` (Song, Artist, Duration, Size, Archive).
+fn song_text(c: i64, i: i64, out: u8[>..]&) {
+    let s = radio::songs[i];
+    match c {
+        0 => { out.append(radio::txt(s.display)); },
+        1 => { out.append(radio::dash_or(radio::txt(s.artist))); },
+        2 => { out.append(audioplay::ms_text(s.duration_ms)); },
+        3 => { out.append(radio::song_size_text(s.size_bytes)); },
+        _ => { out.append(radio::txt(s.archive)); },
+    }
+}
+
+fn song_cell(c: i64, k: i64, out: u8[>..]&) { song_text(c, radio::song_view[k], out); }
+
+// RadioSongItem's template: the file glyph and name, then the columns.
 fn song_row(ctx: ui::Context, i: i64) {
     let s = radio::songs[i];
     let state, r = audioplay::row(ctx);
     guard state != ui::WIDGET_INVALID else { return; }
     audioplay::paint_row(ctx, state, r, i == radio::selected_song, 0, false);
-    var xs: f32[5] = [0.0; 5];
-    audioplay::columns(r, SONG_COLS, xs);
-    let sub = theme::pal.subtle;
-    audioplay::cell(ctx, r, xs[1], SONG_COLS[0], radio::txt(s.archive), sub, false);
-    audioplay::cell(ctx, r, xs[2], SONG_COLS[1], radio::song_size_text(s.size_bytes), sub, true);
-    audioplay::cell_in(ctx, audioplay::mono(ctx), r, xs[3], SONG_COLS[2], audioplay::ms_text(s.duration_ms), sub, true);
-    audioplay::cell(ctx, r, xs[4], SONG_COLS[3], radio::dash_or(radio::txt(s.artist)), sub, false);
-    audioplay::name_cell(ctx, r, xs[4], false, false, radio::txt(s.display));
+    let xs = cols::lefts(SONG_COLS, r);
+    cols::name_cell(ctx, cols::rect(SONG_COLS, 0, xs, r), false, 6.0, icons::FILE_AUDIO, radio::txt(s.display), theme::pal.text);
+    for c in 1..5 {
+        var t: u8[>..] = [];
+        song_text(c, i, t);
+        cols::text_cell(ctx, SONG_COLS, c, xs, r, t, theme::pal.subtle);
+    }
     if state == ui::WIDGET_VALID && gate::hovering(ctx, r) {
         var st: u8[>..] = [];
         radio::stream_text(st, s.stream_id);
@@ -660,29 +701,10 @@ fn playlist(ctx: ui::Context, o: ui::Rect) {
     }
 
     let hr = ui::rect(o.x, r.y + r.h, o.w, 27.0);
-    ui::fill_rect(ctx, hr, 0.0, theme::pal.surface);
-    audioplay::hline(ctx, hr.x, hr.y + 26.0, hr.w);
-    var xs: f32[8] = [0.0; 8];
-    track_columns(ui::rect(hr.x, hr.y, hr.w - 14.0, 26.0), xs);
-    let names = ["#", "Title", "Artist", "Kind", "Duration", "Size", "Archive"];
-    let right = [false, false, false, false, true, true, false];
-    let font = ui::font(ctx);
-    for i in 7 {
-        let cell = ui::rect(xs[i], hr.y, xs[i + 1] - xs[i], 26.0);
-        if gate::hovering(ctx, cell) {
-            ui::fill_rect(ctx, cell, 0.0, audioplay::over(theme::pal.surface, if ui::input_is_mouse_down(ctx, ui::BUTTON_LEFT) { 102 } else { 51 }));
-        }
-        ui::fill_rect(ctx, ui::rect(cell.x + cell.w - 1.0, cell.y, 1.0, cell.h), 0.0, theme::pal.border);
-        var label: u8[>..] = [];
-        label.append(names[i]);
-        if radio::station_sort == i { label.append(if radio::station_desc { " \xe2\x96\xbc" } else { " \xe2\x96\xb2" }); }
-        var cut: u8[>..] = [];
-        audioplay::fit(cut, font, label, cell.w - 13.0);
-        let tw = ui::text_width(font, cut);
-        let tx = if right[i] { cell.x + cell.w - 7.0 - tw } else { cell.x + 6.0 };
-        audioplay::text_at(ctx, font, tx, audioplay::centred_top(cell.y, cell.h, font), cut, theme::pal.text);
-        if gate::click_in(ctx, ui::BUTTON_LEFT, cell) { radio::sort_station_by(i); }
-    }
+    header_bounds = hr;
+    header_table = TRACK_COLS;
+    let k = cols::header(ctx, TRACK_COLS, hr, radio::station_sort, radio::station_desc, radio::playlist_view.len, track_cell);
+    if k >= 0 { radio::sort_station_by(k); }
 
     let bounds = ui::rect(o.x, hr.y + 27.0, o.w, max(0.0, o.y + o.h - hr.y - 27.0));
     // RadioStationTrackList's PointerPressed.
@@ -700,41 +722,44 @@ fn playlist(ctx: ui::Context, o: ui::Rect) {
         for k in view.begin..view.end { track_row(ctx, radio::playlist_view[k]); }
         ui::list_view_end(ctx);
     }
+    cols::hscroll(ctx, TRACK_COLS, bounds);
     if has_keys(FOCUS_TRACKS) { track_keys(ctx); }
 }
 
-// The Grid's columns "40,*,170,64,70,82,155": xs[i] is column i's left, xs[7] the right edge.
-fn track_columns(r: ui::Rect, xs: f32[:]) {
-    var fixed: f32 = 0.0;
-    for wi in TRACK_COLS { fixed += wi; }
-    let star = max(0.0, r.w - fixed);
-    var x = r.x;
-    for i in 7 {
-        xs[i] = x;
-        x += if i == 1 { star } else { TRACK_COLS[i] };
+// RadioStationTrack's text in column `c` (#, Title, Artist, Kind, Duration, Size, Archive).
+fn track_text(c: i64, i: i64, out: u8[>..]&) {
+    let t = radio::playlist[i];
+    match c {
+        0 => { out.append(str(t.number)); },
+        1 => { out.append(radio::txt(t.title)); },
+        2 => { out.append(radio::dash_or(radio::txt(t.artist))); },
+        3 => { out.append(radio::txt(t.kind)); },
+        4 => { out.append(audioplay::ms_text(t.duration_ms)); },
+        5 => { out.append(radio::song_size_text(t.size_bytes)); },
+        _ => { out.append(radio::txt(t.archive)); },
     }
-    xs[7] = x;
 }
 
-// RadioStationTrack's template: the same columns; the number with Margin
-// 10,2 in 11 px mono, the rest with Margin 6,2.
+fn track_cell(c: i64, k: i64, out: u8[>..]&) { track_text(c, radio::playlist_view[k], out); }
+
+// RadioStationTrack's template: the number with Padding 10,0 in 11 px
+// mono, the title in the text colour, the rest subtle, Padding 6,0.
 fn track_row(ctx: ui::Context, i: i64) {
-    let t = radio::playlist[i];
     let state, r = audioplay::row(ctx);
     guard state != ui::WIDGET_INVALID else { return; }
     audioplay::paint_row(ctx, state, r, i == radio::selected_track, 0, false);
-    var xs: f32[8] = [0.0; 8];
-    track_columns(r, xs);
-    let sub = theme::pal.subtle;
-    var num: u8[>..] = [];
-    format(num, t.number);
-    audioplay::cell_in(ctx, audioplay::mono(ctx), r, xs[0] + 4.0, xs[1] - xs[0] - 4.0, num, sub, false);
-    audioplay::cell(ctx, r, xs[1], xs[2] - xs[1], radio::txt(t.title), theme::pal.text, false);
-    audioplay::cell(ctx, r, xs[2], xs[3] - xs[2], radio::dash_or(radio::txt(t.artist)), sub, false);
-    audioplay::cell(ctx, r, xs[3], xs[4] - xs[3], radio::txt(t.kind), sub, false);
-    audioplay::cell_in(ctx, audioplay::mono(ctx), r, xs[4], xs[5] - xs[4], audioplay::ms_text(t.duration_ms), sub, true);
-    audioplay::cell(ctx, r, xs[5], xs[6] - xs[5], radio::song_size_text(t.size_bytes), sub, true);
-    audioplay::cell(ctx, r, xs[6], xs[7] - xs[6], radio::txt(t.archive), sub, false);
+    let xs = cols::lefts(TRACK_COLS, r);
+    for c in 7 {
+        var s: u8[>..] = [];
+        track_text(c, i, s);
+        if c == 0 {
+            if cols::shown(TRACK_COLS, 0) {
+                cols::padded_cell(ctx, cols::rect(TRACK_COLS, 0, xs, r), 10.0, 10.0, s, theme::fonts.mono, theme::pal.subtle, false);
+            }
+        } else {
+            cols::text_cell(ctx, TRACK_COLS, c, xs, r, s, if c == 1 { theme::pal.text } else { theme::pal.subtle });
+        }
+    }
     let hit = audioplay::hit(ctx, state, r);
     if hit.clicked || hit.right { radio::set_track(i); }
     if hit.double { audioplay::play(); }

@@ -12,6 +12,7 @@ import gui.game;
 import gui.update_ui;
 import gui.window_icon;
 import gui.audio.player;
+import gui.radio.sim;
 import gui.viewer.viewer;
 import gui.explorer.actions;
 import gui.pages.world;
@@ -83,6 +84,7 @@ fn main() {
         }
         app::frame(s, ctx);
         audioplay::poll();
+        radiosim::poll();
         let bg = theme::pal.surface;
         gfx::begin_screen(float4 { bg.r / 255.0, bg.g / 255.0, bg.b / 255.0, 1.0 });
         gfx::end_pass();

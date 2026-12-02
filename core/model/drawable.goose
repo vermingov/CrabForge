@@ -30,6 +30,27 @@ fn catalog_texture(c: const TextureCatalog&, s: MeshSet&, hash: u64) -> i64 {
     return index;
 }
 
+// C#'s second chance for a mesh left without a colour texture (its pick
+// missing, undecodable or the magenta placeholder): the first candidate,
+// in rank order, that decodes to something else.
+fn retry_candidates(r: carve::Res, c: const TextureCatalog&, cache: TextureCache&, s: MeshSet&, m: Mesh&, mat: const Material&) {
+    for k in mat.candidates_first..mat.candidates_first + mat.candidates_count {
+        let cand = cache.candidates[k];
+        let t = if cand.has_hash { catalog_texture(c, s, cand.hash) } else { embedded_texture(r, cache, s, cand.embedded) };
+        if t < 0 || imaging::is_magenta_placeholder(rgba_of(s, s.textures[t])) { continue; }
+        let changed = cand.has_hash != m.has_texture_hash || cand.hash != m.texture_hash;
+        m.texture = t;
+        m.texture_cutout = is_cutout(m.pass, rgba_of(s, s.textures[t]));
+        m.has_texture_hash = cand.has_hash;
+        m.texture_hash = cand.hash;
+        m.texture_name = "";
+        let e = cache.embedded.get(cand.embedded);
+        if !cand.has_hash && e { m.texture_name = e.name; }
+        if changed { m.texture_fallback = true; }
+        return;
+    }
+}
+
 // Moves a mesh decoded into `from` onto the end of `s`, rebasing its ranges.
 fn commit(s: MeshSet&, from: const MeshSet&, m: Mesh&) {
     m.first_vertex = s.positions.len;
@@ -123,7 +144,8 @@ fn extract_meshes(r: carve::Res, s: MeshSet&, catalog: const TextureCatalog? = n
     }
 
     var materials: Material[>..] = [];
-    resolve_materials(r, geoms, catalog, sg, s, materials);
+    var cache = TextureCache { .. };
+    resolve_materials(r, geoms, catalog, sg, s, materials, cache);
 
     var palettes = dictionary<u64, PaletteRef> {};
     var scanned = false;
@@ -157,7 +179,10 @@ fn extract_meshes(r: carve::Res, s: MeshSet&, catalog: const TextureCatalog? = n
                 palette_index.insert(mat.tint_key, m.tint);
             }
         }
-        if catalog && !finish_textures(catalog, s, m) { continue; }
+        if catalog {
+            if !finish_textures(catalog, s, m) { continue; }
+            if m.texture < 0 { retry_candidates(r, catalog, cache, s, m, mat); }
+        }
         commit(s, scratch, m);
         s.meshes.push(m);
     }
