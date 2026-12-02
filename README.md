@@ -4,7 +4,7 @@ Independent open-source research, visualization and extraction toolkit for next-
 
 > **Disclaimer:** This repository contains **source code only**. It contains **no copyrighted game files, game assets, encryption keys, or proprietary third-party binaries**. All tests use synthetic data. Users are solely responsible for ensuring they only inspect lawfully accessible local files.
 
-This is the Goose port of CrabForge, in development on the `goose-port` branch: the whole C# application (Core, CLI, GUI and the probe tool) ported to Goose, a memory-safe systems language without a heap that compiles to C, so it runs natively on Linux and Windows. The main CrabForge is the C# edition on [`main`](https://github.com/Crab-Port/CrabForge). Both read and write the same index caches and settings, so switching between them keeps your indexes, favorites, labels, colors and presets.
+This is the Goose port of CrabForge, in development on the `goose-port` branch: the whole C# application (Core, CLI, GUI and the probe tool) ported to Goose, a memory-safe systems language without a heap that compiles to C, so it runs natively on Linux and Windows. The main CrabForge is the C# edition at [SKBwastaken/CrabForge](https://github.com/SKBwastaken/CrabForge); this port follows it up to its `v0.11.0`. Both read and write the same index caches and settings, so switching between them keeps your indexes, favorites, labels, colors and presets.
 
 ## Features
 
@@ -24,7 +24,7 @@ This is the Goose port of CrabForge, in development on the `goose-port` branch: 
 
 ## Install
 
-Download the archive for your system from [Releases](https://github.com/Crab-Port/CrabForge/releases) (the `goose-v*` releases) and unpack it anywhere.
+Download the archive for your system from [Releases](https://github.com/vermingov/CrabForge/releases) (the `goose-v*` releases) and unpack it anywhere.
 
 - **Linux:** `CrabForge-goose-linux-x64.tar.gz`. Needs the system's Opus library (`opus` on Arch, `libopus0` on Debian and Ubuntu, `opus` on Fedora). To get a menu entry, copy `crabforge.png` to `~/.local/share/icons/` and `io.github.crabport.CrabForge.desktop` to `~/.local/share/applications/`, with `crabforge_gui` on your `PATH`.
 - **Windows:** `CrabForge-goose-win-x64.zip`, with `opus.dll` included.
@@ -84,7 +84,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=gfx
 cmake --build build --config Release
 ```
 
-Then, with `goose` on your `PATH`, in a clone of this branch (`git clone -b goose-port https://github.com/Crab-Port/CrabForge.git`):
+Then, with `goose` on your `PATH`, in a clone of this branch (`git clone -b goose-port https://github.com/vermingov/CrabForge.git`):
 
 ```
 goose build crabforge_gui.goose -o crabforge_gui
@@ -102,7 +102,7 @@ CrabForge is the work of several people, in this order:
 
 - **[nullbrik](https://github.com/nullbrik)**, [nullbrik/RageForge](https://github.com/nullbrik/RageForge) (`v0.7.271126`): the original RageForge. RPF9 carving and TTPF decoding, the 3D World streaming viewer, the 3D Peds assembler, Xbox BCPack BC1 support, the RDNA2 shader disassembler, the unit test suite and the update check.
 - **[zsy-miao](https://github.com/zsy-miao)**, [zsy-miao/RageForge](https://github.com/zsy-miao/RageForge) (`v0.4.1`): the restored export and extraction layer. PNG writer, glTF (`.glb`) export, scene export, WAV writing, raw and batch texture export, and the CLI export commands.
-- **[SKBwastaken](https://github.com/SKBwastaken)** and **[akitm](https://github.com/akitm)**, [Crab-Port/CrabForge](https://github.com/Crab-Port/CrabForge) (formerly SKBwastaken/RageForge), up to `v0.10.0`: CrabForge itself. The in-app Bink 2 player and video export, volume and mute, viewer navigation, image zoom, Peds export, favorites and archive notes, the gallery, presets and tag packs, the Audio, Radio and Models tabs, the radio simulator, the 3D preview sidebar, the updater, and the CrabForge name and crab icon.
+- **[SKBwastaken](https://github.com/SKBwastaken)** and **[akitm](https://github.com/akitm)**, [SKBwastaken/CrabForge](https://github.com/SKBwastaken/CrabForge) (formerly Crab-Port/CrabForge and SKBwastaken/RageForge), up to `v0.11.0`: CrabForge itself. The in-app Bink 2 player and video export, volume and mute, viewer navigation, image zoom, Peds export, favorites and archive notes, the gallery, presets and tag packs, the Audio, Radio and Models tabs, the radio simulator, the 3D preview sidebar, the updater, and the CrabForge name and crab icon.
 - **[Dvckie](https://github.com/Dvckie)**: the idea for the gallery view.
 - **[vermingov](https://github.com/vermingov)**: the Goose edition, `1.0.0` onwards.
 

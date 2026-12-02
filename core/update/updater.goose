@@ -3,7 +3,7 @@
 //
 // Two ways to be out of date, checked in this order:
 // * a newer GitHub release on the Goose line: tags `goose-v<version>` on
-//   Crab-Port/CrabForge (the `v*` tags are the C# builds), with the archive
+//   vermingov/CrabForge, with the archive
 //   for this platform attached;
 // * running from a git checkout whose branch is behind its upstream: then
 //   updating is `git pull --ff-only` and rebuilding with goose.
@@ -20,9 +20,9 @@ import core.fsutil;
 import core.platform;
 namespace update;
 
-let VERSION = "1.0.2";
-let REPOSITORY = "Crab-Port/CrabForge";
-let RELEASES_PAGE = "https://github.com/Crab-Port/CrabForge/releases";
+let VERSION = "1.1.0";
+let REPOSITORY = "vermingov/CrabForge";
+let RELEASES_PAGE = "https://github.com/vermingov/CrabForge/releases";
 let TAG_PREFIX = "goose-v";
 
 struct Info {
