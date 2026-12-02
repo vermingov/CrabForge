@@ -22,7 +22,7 @@ import core.fsutil;
 import core.platform;
 namespace update;
 
-let VERSION = "1.1.0";
+let VERSION = "1.2.0";
 let REPOSITORY = "vermingov/CrabForge";
 let RELEASES_PAGE = "https://github.com/vermingov/CrabForge/releases";
 let TAG_PREFIX = "goose-v";
