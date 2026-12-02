@@ -386,7 +386,9 @@ fn sidebar_from_explorer(s: app::State&, ctx: ui::Context) {
 
     guard show_category(s, ctx, "Map placements") else { return; }
     select_entry(s, ctx, E_BLOCK);
-    check::that(preview::mesh_stats == "Loading world block...", str("a map block loads as a world block: ", preview::mesh_stats));
+    // The worker may finish within the frame that selected it, so the block's own stats count too.
+    check::that(preview::mesh_stats == "Loading world block..." || starts_with(preview::mesh_stats, "Map placement"),
+                str("a map block loads as a world block: ", preview::mesh_stats));
     loaded(s, ctx);
     check::that(preview::scene_mode, "with Time and Water");
     check::that(render::views[render::VIEW_PREVIEW].world, "under the sky");
