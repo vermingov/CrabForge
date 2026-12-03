@@ -138,13 +138,20 @@ fn skip_hd_rows(level: i64, rows: i64[>..]&) {
     rows.resize(w);
 }
 
+// Whether the streamed map takes the interiors in too, at the places they
+// stand: an interior's props are HD models, so its block joins the HD cells
+// only, and its props bin by position like a map block's.
+var with_interiors = true;
+
 fn build_grids() {
     if grids_generation == game::generation { return; }
     let ix .= game::ix;
     var hd: i64[>..] = [];
     var all: i64[>..] = [];
     for e, i in ix.entries {
-        if e.tag != "mp" || !index::has_bounds(e) { continue; }
+        if !index::has_bounds(e) { continue; }
+        if e.tag == "it" && with_interiors && e.bounds.w <= MAX_BLOCK_RADIUS { hd.push(i); }
+        if e.tag != "mp" { continue; }
         all.push(i);
         if e.bounds.w <= MAX_BLOCK_RADIUS { hd.push(i); }
     }

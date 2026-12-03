@@ -72,3 +72,34 @@ fn ::test_gui_world_links() {
     index::clear_index(game::ix);
     game::generation++;
 }
+
+// Interiors join the streamed map's HD cells while the switch is on, never
+// its LOD cells, and leave them when it is off.
+fn ::test_gui_world_interiors() {
+    index::clear_index(game::ix);
+    gui_world_links_test::add_block(game::ix, "block", float4 { 50.0, 50.0, 0.0, 20.0 });
+    gui_world_links_test::add_block(game::ix, "cafe", float4 { 60.0, 60.0, 5.0, 10.0 });
+    game::ix.entries[1].tag.clear();
+    game::ix.entries[1].tag.append("it");
+    game::generation++;
+
+    let cell = world::GridCell { x: 0, y: 0 };
+    worldview::with_interiors = true;
+    worldview::grids_generation = -1;
+    worldview::build_grids();
+    let hd = worldview::rows_of(0, cell);
+    let lod = worldview::rows_of(1, cell);
+    check::that(hd.len == 2 && hd[1] == 1, "world interiors: an interior streams in its HD cell");
+    check::that(lod.len == 1 && lod[0] == 0, "world interiors: LOD cells read map blocks only");
+
+    worldview::with_interiors = false;
+    worldview::grids_generation = -1;
+    worldview::build_grids();
+    let off = worldview::rows_of(0, cell);
+    check::that(off.len == 1 && off[0] == 0, "world interiors: off, the HD cell holds the map block only");
+
+    worldview::with_interiors = true;
+    worldview::grids_generation = -1;
+    index::clear_index(game::ix);
+    game::generation++;
+}

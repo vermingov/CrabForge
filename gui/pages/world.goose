@@ -51,6 +51,8 @@ let RADIUS_LABELS = ["700", "1500", "3000", "6000", "16000"];
 let HELP = "Left drag: look · Right drag: pan · Wheel: zoom · WASD/ZQSD: move · E/Space: up · C: down · Shift: faster · Ctrl: slower · Speed: move speed · F: First Person";
 let FP_HELP = "FPS Mode · Click viewport for mouse look · WASD: move · Space: up · Ctrl: down · Shift: faster · Wheel: speed · Esc: release mouse · F: Orbit";
 let FP_LABEL = "First Person (F)";
+let INTERIORS_LABEL = "Interiors";
+let INTERIORS_TIP = "Stream every interior at its place in the map. Off: an interior loads alone";
 let FP_TIP = "Toggle First-Person fly camera (F) · WASD move · Space up · Ctrl down · Shift faster · Wheel speed · Esc release mouse";
 
 let V = render::VIEW_WORLD;
@@ -337,18 +339,38 @@ fn load_world() {
         return;
     }
     radius_index = RADII.len - 1;
-    start_streaming(start, "the whole map", WORLD_START_RADIUS);
+    start_streaming(start, if with_interiors { "the whole map and its interiors" } else { "the whole map" }, WORLD_START_RADIUS);
 }
 
-// WorldViewModel.LoadAsync: a map block streams around itself; an interior
-// (or a block without bounds) loads as one scene. False for other rows.
+// The Interiors switch: the HD cells are what interiors join, so their
+// chunks are dropped and stream again from the grids built anew.
+fn set_interiors(on: bool) {
+    with_interiors = on;
+    worldview::grids_generation = -1;
+    if !streaming { return; }
+    build_grids();
+    var keys: i64[>..] = [];
+    loaded.each() { k, b => keys.push(k); };
+    loading.each() { k, cancelled => if !cancelled { keys.push(k); } };
+    for k in keys {
+        if render::level_of(chunk_of(k).tier) != 0 { continue; }
+        if loading.contains(k) { loading.insert(k, true); }
+        drop_chunk(k);
+    }
+    pump();
+}
+
+// WorldViewModel.LoadAsync: a map block streams around itself, and so does
+// an interior while Interiors is on; otherwise an interior (or a block
+// without bounds) loads as one scene. False for other rows.
 fn load_place(row: i64) -> bool {
     let ix .= game::ix;
     if row < 0 || row >= ix.entries.len || !is_place(ix.entries[row]) { return false; }
     let e = ix.entries[row];
     let name = index::name(ix, e);
-    if e.tag == "mp" && index::has_bounds(e) {
-        start_streaming(float3 { e.bounds.x, e.bounds.y, e.bounds.z }, name, 0.0);
+    let in_world = e.tag == "mp" || (e.tag == "it" && with_interiors && e.bounds.w <= MAX_BLOCK_RADIUS);
+    if in_world && index::has_bounds(e) {
+        start_streaming(float3 { e.bounds.x, e.bounds.y, e.bounds.z }, name, if e.tag == "it" { e.bounds.w } else { 0.0 });
         return true;
     }
     stop_streaming();
@@ -568,16 +590,20 @@ fn side(ctx: ui::Context, h: f32) {
     let w = render::SIDE_W - 2.0 * render::MARGIN;
     let half = (w - render::GAP) * 0.5;
     let cancel_w = ceil(ui::text_width(theme::fonts.text, "Cancel")) + 16.0;
+    let interiors_w = ceil(theme::checkbox_w(INTERIORS_LABEL));
     let y_search = render::MARGIN + render::BUTTON_H + render::GAP;
     let y_combos = y_search + render::BOX_H + render::GAP;
     let y_load = y_combos + render::BOX_H + render::GAP;
     let y_speed = y_load + render::BUTTON_H + render::GAP;
     let top_h = y_speed + render::BOX_H + render::MARGIN;
-    ui::layout_space_begin(ctx, ui::STATIC, top_h, 7);
+    ui::layout_space_begin(ctx, ui::STATIC, top_h, 8);
 
-    ui::layout_space_push(ctx, ui::rect(x, render::MARGIN, w, render::BUTTON_H));
+    ui::layout_space_push(ctx, ui::rect(x, render::MARGIN, w - render::GAP - interiors_w, render::BUTTON_H));
     if ui::widget_is_hovered(ctx) { theme::show_tip(ctx, "Fly over the whole map; detail loads as you get closer"); }
     if render::accent_button(ctx, "Load world") { load_world(); }
+    ui::layout_space_push(ctx, ui::rect(x + w - interiors_w, render::MARGIN, interiors_w, render::BUTTON_H));
+    var interiors = with_interiors;
+    if theme::checkbox(ctx, INTERIORS_LABEL, interiors, INTERIORS_TIP) { set_interiors(interiors); }
 
     ui::layout_space_push(ctx, ui::rect(x, y_search, w, render::BOX_H));
     if render::search_field(ctx, search, "Search places (house, gas, interior...)") { search_changed_at = gfx::time(); }
