@@ -73,32 +73,39 @@ fn ::test_gui_world_links() {
     game::generation++;
 }
 
-// Interiors join the streamed map's HD cells while the switch is on, never
-// its LOD cells, and leave them when it is off.
-fn ::test_gui_world_interiors() {
+// Load entire map: interiors and blocks too large for the HD cells join
+// them (never the LOD cells), and leave when the map is loaded plainly.
+fn ::test_gui_world_entire_map() {
     index::clear_index(game::ix);
     gui_world_links_test::add_block(game::ix, "block", float4 { 50.0, 50.0, 0.0, 20.0 });
     gui_world_links_test::add_block(game::ix, "cafe", float4 { 60.0, 60.0, 5.0, 10.0 });
+    gui_world_links_test::add_block(game::ix, "huge", float4 { 0.0, 0.0, 0.0, 2000.0 });
     game::ix.entries[1].tag.clear();
     game::ix.entries[1].tag.append("it");
     game::generation++;
 
     let cell = world::GridCell { x: 0, y: 0 };
-    worldview::with_interiors = true;
+    worldview::entire_map = true;
     worldview::grids_generation = -1;
     worldview::build_grids();
     let hd = worldview::rows_of(0, cell);
     let lod = worldview::rows_of(1, cell);
-    check::that(hd.len == 2 && hd[1] == 1, "world interiors: an interior streams in its HD cell");
-    check::that(lod.len == 1 && lod[0] == 0, "world interiors: LOD cells read map blocks only");
+    check::that(hd.len == 3, "entire map: the interior and the huge block stream in the HD cell");
+    check::that(lod.len == 2 && lod[0] == 0 && lod[1] == 2, "entire map: LOD cells read map blocks only");
 
-    worldview::with_interiors = false;
+    worldview::entire_map = false;
     worldview::grids_generation = -1;
     worldview::build_grids();
-    let off = worldview::rows_of(0, cell);
-    check::that(off.len == 1 && off[0] == 0, "world interiors: off, the HD cell holds the map block only");
+    let plain = worldview::rows_of(0, cell);
+    check::that(plain.len == 1 && plain[0] == 0, "whole map: the HD cell holds the small map block only");
 
-    worldview::with_interiors = true;
+    // The detail bands stretch: a detail chunk 200 m out shows only for the entire map.
+    let far = render::chunk_key(render::Chunk { cell: world::GridCell { x: 1, y: 0 }, tier: render::TIER_DETAIL });
+    let at = render::StreamPos { camera: float2 { 0.0, 100.0 }, height: 0.0, radius: 3000.0 };
+    var stretched = at;
+    stretched.detail = 2.5;
+    check::that(!render::rendered(at, far, 0.0) && render::rendered(stretched, far, 0.0), "entire map: detail props reach further");
+
     worldview::grids_generation = -1;
     index::clear_index(game::ix);
     game::generation++;

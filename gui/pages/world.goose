@@ -17,6 +17,7 @@ import gui.game;
 import core.index.game_index;
 import core.index.model_lookup;
 import core.netfmt;
+import core.platform;
 import core.world.map_grid;
 import core.world.map_placement;
 import core.world.scene;
@@ -34,6 +35,15 @@ namespace worldview;
 
 let MAX_LISTED = 5000;
 let GEOMETRY_BUDGET: i64 = 2048 << 20;
+// Load entire map: every detail band reaches this many times as far, and
+// the geometry may take a quarter of the RAM, until the GPU shows it is
+// full (render::stalls): then the budget shrinks under what was loaded.
+// Only what reaches past the game's own distances is held to it.
+let ENTIRE_DETAIL: f32 = 2.5;
+let ENTIRE_BUDGET_MAX: i64 = 6144 << 20;
+let ENTIRE_BUDGET_MIN: i64 = 1024 << 20;
+var entire_cap: i64 = ENTIRE_BUDGET_MAX;
+var seen_stalls: i64 = 0;
 let HYSTERESIS: f32 = 120.0;
 let RETIRE_GRACE: f64 = 4.0;
 let WHOLE_MAP_RADIUS = 16000;
@@ -51,8 +61,6 @@ let RADIUS_LABELS = ["700", "1500", "3000", "6000", "16000"];
 let HELP = "Left drag: look · Right drag: pan · Wheel: zoom · WASD/ZQSD: move · E/Space: up · C: down · Shift: faster · Ctrl: slower · Speed: move speed · F: First Person";
 let FP_HELP = "FPS Mode · Click viewport for mouse look · WASD: move · Space: up · Ctrl: down · Shift: faster · Wheel: speed · Esc: release mouse · F: Orbit";
 let FP_LABEL = "First Person (F)";
-let INTERIORS_LABEL = "Interiors";
-let INTERIORS_TIP = "Stream every interior at its place in the map. Off: an interior loads alone";
 let FP_TIP = "Toggle First-Person fly camera (F) · WASD move · Space up · Ctrl down · Shift faster · Wheel speed · Esc release mouse";
 
 let V = render::VIEW_WORLD;
@@ -141,7 +149,33 @@ var retiring = dictionary<i64, f64> {};     // chunk key -> since
 var pumped_at: f64 = 0.0;
 
 // The camera as streaming sees it.
-fn pos() -> render::StreamPos { render::StreamPos { camera: camera, height: height, radius: radius() } }
+fn pos() -> render::StreamPos {
+    render::StreamPos { camera: camera, height: height, radius: radius(), detail: if entire_map { ENTIRE_DETAIL } else { 1.0 } }
+}
+
+fn geometry_budget() -> i64 {
+    if !entire_map { return GEOMETRY_BUDGET; }
+    return min(clamp(platform::physical_memory() / 4, GEOMETRY_BUDGET, ENTIRE_BUDGET_MAX), entire_cap);
+}
+
+// Shrinks the entire map's budget to 85% of what is loaded each time the
+// GPU stalled since the last look.
+fn learn_gpu_limit() {
+    if render::stalls == seen_stalls { return; }
+    seen_stalls = render::stalls;
+    if !entire_map { return; }
+    entire_cap = max(ENTIRE_BUDGET_MIN, min(entire_cap, total_bytes() * 85 / 100));
+}
+
+// What the budget may drop: the small-model tiers, and on the entire map
+// whatever the game's own distances would not show.
+fn budgeted(key: i64) -> bool {
+    if is_optional(chunk_of(key).tier) { return true; }
+    if !entire_map { return false; }
+    var plain = pos();
+    plain.detail = 1.0;
+    return !render::rendered(plain, key, 0.0);
+}
 
 fn key_of(c: render::Chunk) -> i64 { render::chunk_key(c) }
 fn chunk_of(key: i64) -> render::Chunk { render::chunk_at(key) }
@@ -234,30 +268,31 @@ fn pump() {
     waiting_for_links = worldview::links_pending();
     if waiting_for_links { stream_info(); return; }
     pumped_at = gfx::time();
+    learn_gpu_limit();
     let want = wanted(pos());
     var total = total_bytes();
+    let budget = geometry_budget();
     var evictable: i64[>..<] = [];
     var have_evictable = false;
     for key in want {
         if in_flight() >= max_in_flight() { break; }
         if loaded.contains(key) || loading.contains(key) { continue; }
-        let c = chunk_of(key);
-        if total >= GEOMETRY_BUDGET && is_optional(c.tier) {
+        if total >= budget && budgeted(key) {
             let d = chunk_distance(key);
             if !have_evictable {
                 var keys: i64[>..] = [];
-                loaded.each() { k, b => if is_optional(chunk_of(k).tier) || !rendered(k, HYSTERESIS) { keys.push(k); } };
+                loaded.each() { k, b => if budgeted(k) || !rendered(k, HYSTERESIS) { keys.push(k); } };
                 stable_sort(keys) { a, b => chunk_distance(a) < chunk_distance(b) };
                 for k in keys { evictable.push(k); }
                 have_evictable = true;
             }
-            while total >= GEOMETRY_BUDGET && evictable.len > 0 && chunk_distance(evictable[evictable.len - 1]) > d {
+            while total >= budget && evictable.len > 0 && chunk_distance(evictable[evictable.len - 1]) > d {
                 let farthest = evictable.pop();
                 let b = loaded.get(farthest);
                 if b { total -= b; }
                 drop_chunk(farthest);
             }
-            if total >= GEOMETRY_BUDGET { continue; }
+            if total >= budget { continue; }
         }
         load_chunk(key);
     }
@@ -272,7 +307,8 @@ fn stream_info() {
     var lod = 0;
     loaded.each() { k, b => if is_lod_tier(chunk_of(k).tier) { lod++; } else { hd++; } };
     var s: u8[>..] = [];
-    s.append(if waiting_for_links { "Map streaming (preparing LOD links)    " } else { "Map streaming    " });
+    s.append(if entire_map { "Entire map" } else { "Map streaming" });
+    s.append(if waiting_for_links { " (preparing LOD links)    " } else { "    " });
     netfmt::fixed(s, camera.x, 0);
     s.append(", ");
     netfmt::fixed(s, camera.y, 0);
@@ -285,7 +321,7 @@ fn stream_info() {
     s.append("    ");
     index::format_n0(s, total >> 20);
     s.append(" MB geometry");
-    if total >= GEOMETRY_BUDGET { s.append(" (memory budget reached)"); }
+    if total >= geometry_budget() { s.append(" (memory budget reached)"); }
     if failed_cells > 0 { format(s, "    ", failed_cells, " failed"); }
     set_info(s);
 }
@@ -330,45 +366,36 @@ fn update_camera(eye: float3, h: f32) {
 // --- loading ----------------------------------------------------------------------
 
 // WorldViewModel.LoadWorldAsync: the whole map, starting over its densest
-// square kilometre.
-fn load_world() {
+// square kilometre. `entire`: Load entire map, with every interior and
+// every prop, and the detail bands stretched (world_index's entire_map).
+fn load_world(entire: bool) {
     let start, any = world_start();
     if !any {
         stop_streaming();
         set_info("No map blocks indexed.");
         return;
     }
+    set_entire(entire);
     radius_index = RADII.len - 1;
-    start_streaming(start, if with_interiors { "the whole map and its interiors" } else { "the whole map" }, WORLD_START_RADIUS);
+    start_streaming(start, if entire { "the entire map" } else { "the whole map" }, WORLD_START_RADIUS);
 }
 
-// The Interiors switch: the HD cells are what interiors join, so their
-// chunks are dropped and stream again from the grids built anew.
-fn set_interiors(on: bool) {
-    with_interiors = on;
+// The HD grid differs between the modes, so it is built again.
+fn set_entire(entire: bool) {
+    if entire_map == entire { return; }
+    entire_map = entire;
     worldview::grids_generation = -1;
-    if !streaming { return; }
-    build_grids();
-    var keys: i64[>..] = [];
-    loaded.each() { k, b => keys.push(k); };
-    loading.each() { k, cancelled => if !cancelled { keys.push(k); } };
-    for k in keys {
-        if render::level_of(chunk_of(k).tier) != 0 { continue; }
-        if loading.contains(k) { loading.insert(k, true); }
-        drop_chunk(k);
-    }
-    pump();
 }
 
 // WorldViewModel.LoadAsync: a map block streams around itself, and so does
-// an interior while Interiors is on; otherwise an interior (or a block
+// an interior after Load entire map; otherwise an interior (or a block
 // without bounds) loads as one scene. False for other rows.
 fn load_place(row: i64) -> bool {
     let ix .= game::ix;
     if row < 0 || row >= ix.entries.len || !is_place(ix.entries[row]) { return false; }
     let e = ix.entries[row];
     let name = index::name(ix, e);
-    let in_world = e.tag == "mp" || (e.tag == "it" && with_interiors && e.bounds.w <= MAX_BLOCK_RADIUS);
+    let in_world = e.tag == "mp" || (e.tag == "it" && entire_map);
     if in_world && index::has_bounds(e) {
         start_streaming(float3 { e.bounds.x, e.bounds.y, e.bounds.z }, name, if e.tag == "it" { e.bounds.w } else { 0.0 });
         return true;
@@ -394,7 +421,7 @@ fn load_place(row: i64) -> bool {
 
 // Loads the indexed place of that name ("*" for the whole map).
 fn load_by_name(name: const u8[:]) -> bool {
-    if name == "*" { load_world(); return true; }
+    if name == "*" { load_world(false); return true; }
     for e, i in game::ix.entries {
         if is_place(e) && index::name(game::ix, e).len == name.len && contains_ci(index::name(game::ix, e), name) { return load_place(i); }
     }
@@ -590,7 +617,6 @@ fn side(ctx: ui::Context, h: f32) {
     let w = render::SIDE_W - 2.0 * render::MARGIN;
     let half = (w - render::GAP) * 0.5;
     let cancel_w = ceil(ui::text_width(theme::fonts.text, "Cancel")) + 16.0;
-    let interiors_w = ceil(theme::checkbox_w(INTERIORS_LABEL));
     let y_search = render::MARGIN + render::BUTTON_H + render::GAP;
     let y_combos = y_search + render::BOX_H + render::GAP;
     let y_load = y_combos + render::BOX_H + render::GAP;
@@ -598,12 +624,12 @@ fn side(ctx: ui::Context, h: f32) {
     let top_h = y_speed + render::BOX_H + render::MARGIN;
     ui::layout_space_begin(ctx, ui::STATIC, top_h, 8);
 
-    ui::layout_space_push(ctx, ui::rect(x, render::MARGIN, w - render::GAP - interiors_w, render::BUTTON_H));
+    ui::layout_space_push(ctx, ui::rect(x, render::MARGIN, half, render::BUTTON_H));
     if ui::widget_is_hovered(ctx) { theme::show_tip(ctx, "Fly over the whole map; detail loads as you get closer"); }
-    if render::accent_button(ctx, "Load world") { load_world(); }
-    ui::layout_space_push(ctx, ui::rect(x + w - interiors_w, render::MARGIN, interiors_w, render::BUTTON_H));
-    var interiors = with_interiors;
-    if theme::checkbox(ctx, INTERIORS_LABEL, interiors, INTERIORS_TIP) { set_interiors(interiors); }
+    if ui::button_label(ctx, "Load world") { load_world(false); }
+    ui::layout_space_push(ctx, ui::rect(x + half + render::GAP, render::MARGIN, half, render::BUTTON_H));
+    if ui::widget_is_hovered(ctx) { theme::show_tip(ctx, "Everything: every map block, interior and prop in place, full detail as far as memory allows"); }
+    if render::accent_button(ctx, "Load entire map") { load_world(true); }
 
     ui::layout_space_push(ctx, ui::rect(x, y_search, w, render::BOX_H));
     if render::search_field(ctx, search, "Search places (house, gas, interior...)") { search_changed_at = gfx::time(); }

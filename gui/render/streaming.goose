@@ -29,9 +29,10 @@ let SLOD2_RADIUS: f32 = 3000.0;
 let SMALL_MODEL_RADIUS: f32 = 5.0;
 let LARGE_MODEL_RADIUS: f32 = 15.0;
 
-// Where the camera is over the map (game x, y), how high the eye is, and
-// how far the view reaches.
-struct StreamPos { camera: float2, height: f32, radius: f32 }
+// Where the camera is over the map (game x, y), how high the eye is, how
+// far the view reaches, and how far out each detail band goes (1: the
+// game's distances; the entire map stretches them).
+struct StreamPos { camera: float2, height: f32, radius: f32, detail: f32 = 1.0 }
 
 struct Chunk { cell: world::GridCell, tier: i64 }
 
@@ -80,15 +81,15 @@ fn rendered(p: StreamPos, key: i64, slack: f32) -> bool {
     let level = level_of(c.tier);
     let near = near_of(p, c.cell, level);
     if near > p.radius + slack { return false; }
-    if level > 0 && near <= split_of(level) - slack { return false; }
-    if level < MAX_LEVEL && near_of(p, parent_of(c.cell), level + 1) > split_of(level + 1) + slack { return false; }
-    if c.tier == TIER_DETAIL { return near <= DETAIL_RADIUS + slack; }
-    if c.tier == TIER_NEAR { return near <= NEAR_RADIUS + slack; }
+    if level > 0 && near <= split_of(level) * p.detail - slack { return false; }
+    if level < MAX_LEVEL && near_of(p, parent_of(c.cell), level + 1) > split_of(level + 1) * p.detail + slack { return false; }
+    if c.tier == TIER_DETAIL { return near <= DETAIL_RADIUS * p.detail + slack; }
+    if c.tier == TIER_NEAR { return near <= NEAR_RADIUS * p.detail + slack; }
     return true;
 }
 
 fn reach_of(p: StreamPos, level: i64) -> f32 {
-    if level >= MAX_LEVEL { p.radius } else { min(p.radius, split_of(level + 1) + cell_size_of(level + 1) * 1.5) }
+    if level >= MAX_LEVEL { p.radius } else { min(p.radius, split_of(level + 1) * p.detail + cell_size_of(level + 1) * 1.5) }
 }
 
 fn area_of(key: i64) -> float4 {

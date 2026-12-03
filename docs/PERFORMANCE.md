@@ -382,3 +382,15 @@ Every list is the same as before: the Goose tests in
 `tests/gui_page_open_test.goose` compare each against the plain definition,
 and on the 1M index the face rows (172 rows over 111 archives) and 84 Models
 search, sort and group combinations matched the old code exactly.
+
+**Load entire map.** The World page's second load button streams every
+map block, interior and prop: interiors and blocks over 1.5 km join the HD
+cells, every detail band reaches 2.5 times as far, and what reaches past
+the game's distances is held to a budget of a quarter of the RAM (at most
+6 GB). A mesh whose GPU buffers take over 60 ms to make means the GPU is
+full; the budget then drops to 85% of what is loaded. `crabforge_streambench
+GAME INDEX --entire` times it. On the synthetic stream world (stream_world.py,
+seed 7), 680M with 1 GB VRAM, after the budget learned the GPU: open
+settles in 8.4 s (plain Load world: 1.4 s) with 1.1 GB of geometry; the
+flight runs at p99 11.8 ms a frame, worst 26 ms; until it learned, single
+uploads stalled up to 1 s.

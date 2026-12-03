@@ -30,6 +30,9 @@ namespace render;
 
 let SAMPLES = 4;
 let UPLOAD_BUDGET: f64 = 0.006;
+// A mesh's buffers taking this long to make means the driver is moving
+// memory around: the GPU is full. World's entire map counts these.
+let STALL: f64 = 0.06;
 let WATER_LEVEL: f32 = 0.0;
 let MAX_VIEWS = 9;
 let TEXTURE_SLOTS = 7;
@@ -191,6 +194,7 @@ struct View {
 var pool = Pool {};
 // Whether this frame's poll left meshes waiting.
 var backlog = false;
+var stalls: i64 = 0;
 var pipes = Pipelines {};
 var views: View[9];
 
@@ -468,7 +472,9 @@ fn upload(m: const MeshMsg&) {
     var b = MeshBuffers { view: m.view, key: m.key, vbuf: gfx::Buffer { 0 }, narrow: gfx::Buffer { 0 },
                           wide: gfx::Buffer { 0 }, inst: gfx::Buffer { 0 } };
     var at: i64[>..] = [];
+    let made_at = gfx::time();
     mesh_buffers(m, b, at);
+    if gfx::time() - made_at > STALL { stalls += 1; }
     var drawn: i64[>..] = [];            // each part's draw, -1 if it failed
     for p, i in m.parts {
         let d, ok = part_draw(m, p, b, at[i]);

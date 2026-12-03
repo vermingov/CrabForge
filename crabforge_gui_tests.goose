@@ -38,7 +38,7 @@ fn main() {
     test_gui_export_all();
     test_gui_page_open();
     test_gui_world_links();
-    test_gui_world_interiors();
+    test_gui_world_entire_map();
     test_gui_lod_skip();
     test_gui_pacing();
     check::finish();

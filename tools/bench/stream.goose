@@ -140,7 +140,7 @@ fn move_to(x: f32, y: f32) { worldview::update_camera(float3 { x, y, HEIGHT }, H
 
 fn run(argv: u8[:][:]) -> i32 {
     guard argv.len >= 3 else {
-        print("usage: streambench GAME INDEX_DIR\n");
+        print("usage: streambench GAME INDEX_DIR [--entire]\n");
         return 2;
     }
     game::root.append(argv[1]);
@@ -162,7 +162,7 @@ fn run(argv: u8[:][:]) -> i32 {
 
     var p = Phase {};
     begin(p);
-    worldview::load_world();
+    worldview::load_world(argv.len > 3 && argv[3] == "--entire");
     report("open", p, settle(p));
 
     let jumps: float2[4] = [float2 { 600.0, 600.0 }, float2 { 2600.0, 600.0 }, float2 { 2600.0, 2600.0 }, float2 { 600.0, 2600.0 }];

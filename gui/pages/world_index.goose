@@ -138,10 +138,11 @@ fn skip_hd_rows(level: i64, rows: i64[>..]&) {
     rows.resize(w);
 }
 
-// Whether the streamed map takes the interiors in too, at the places they
-// stand: an interior's props are HD models, so its block joins the HD cells
-// only, and its props bin by position like a map block's.
-var with_interiors = true;
+// Load entire map: every interior joins the HD cells at its place, and so
+// does every map block however large (normally a block over
+// MAX_BLOCK_RADIUS gives only its LOD models), so no prop is left out. An
+// interior's props are HD models: it never joins the LOD cells.
+var entire_map = false;
 
 fn build_grids() {
     if grids_generation == game::generation { return; }
@@ -150,10 +151,10 @@ fn build_grids() {
     var all: i64[>..] = [];
     for e, i in ix.entries {
         if !index::has_bounds(e) { continue; }
-        if e.tag == "it" && with_interiors && e.bounds.w <= MAX_BLOCK_RADIUS { hd.push(i); }
+        if e.tag == "it" && entire_map { hd.push(i); }
         if e.tag != "mp" { continue; }
         all.push(i);
-        if e.bounds.w <= MAX_BLOCK_RADIUS { hd.push(i); }
+        if e.bounds.w <= MAX_BLOCK_RADIUS || entire_map { hd.push(i); }
     }
     // Grown over the blocks' LOD anchors once the links are in (world_links).
     world::build(grid0, hd, render::CELL_SIZE) { r => block_bounds(r) };
